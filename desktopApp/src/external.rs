@@ -174,7 +174,7 @@ fn serve(mut socket: TcpStream, token: &str, path: &str, cookie: &str, upstream:
         return Ok(());
     }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(3600))
         .user_agent("AniGUI/0.3")
         .build()
         .map_err(|e| e.to_string())?;

@@ -207,7 +207,9 @@ impl Client {
             .http
             .get(url)
             .query(&[("path", path)])
-            .header(reqwest::header::COOKIE, &self.cookie);
+            .header(reqwest::header::COOKIE, &self.cookie)
+            // Streaming: o timeout padrão de 30 s mataria arquivos grandes ou pausas longas.
+            .timeout(Duration::from_secs(3600));
         if start > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
         }
@@ -313,7 +315,7 @@ impl Client {
                     }
                     let from = s + have;
                     let http = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(60))
+                        .timeout(Duration::from_secs(3600))
                         .user_agent("AniGUI/0.1")
                         .build()?;
                     let mut resp = http
