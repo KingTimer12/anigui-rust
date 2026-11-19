@@ -1,0 +1,29 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktopApp
+      - name: Build
+        run: cargo build --release --manifest-path desktopApp/Cargo.toml
+      - name: Stage binary
+        shell: pwsh
+        run: Copy-Item desktopApp\target\release\anigui-desktop.exe AniGUI-rust.exe
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: AniGUI-rust.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -1,0 +1,27 @@
+# Build
+target/
+desktopApp/target/
+
+# Binários e distribuição
+*.exe
+*.7z
+desktopApp/AniGUI-rust.exe
+
+# Artefatos legados e evidências não redistribuídas neste repositório
+/AniGUI.exe
+/AniGUI-v3.4.1.7z
+/binaries/
+/build/
+/downloads/
+/download/
+/catalog_cache.json
+/anitsu_config.json
+/instagram-audio.ogg
+/recuperado/
+/evidencias/
+/design-md/
+/tools/
+
+# Screenshots com dados de sessão
+desktopApp/ui-live-profile.png
+desktopApp/canvas-*.png
