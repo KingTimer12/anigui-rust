@@ -12,7 +12,6 @@ pub enum Icon {
     Grid,
     List,
     File,
-    Question,
     Heart,
     ArrowLeft,
     ArrowRight,
@@ -28,6 +27,8 @@ pub enum Icon {
     Check,
     Pause,
     Play,
+    Maximize,
+    Minimize,
 }
 
 pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
@@ -89,11 +90,6 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
                 st,
             );
             stroke_path(p, "M14 2v5a1 1 0 0 0 1 1h5", s, rect, st);
-        }
-        Icon::Question => {
-            p.circle_stroke(map(12.0, 12.0), 10.0 * s, st);
-            stroke_path(p, "M9 9.5a3 2.5 0 016 0c0 2-2 2-3 3.5", s, rect, st);
-            dot(p, map(12.0, 17.0), st);
         }
         Icon::Heart => stroke_path(
             p,
@@ -162,6 +158,18 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
             line(&[map(6.0, 3.0), map(20.0, 12.0)]);
             line(&[map(20.0, 12.0), map(6.0, 21.0)]);
             line(&[map(6.0, 21.0), map(6.0, 3.0)]);
+        }
+        Icon::Maximize => {
+            stroke_path(p, "M8 3H5a2 2 0 0 0-2 2v3", s, rect, st);
+            stroke_path(p, "M21 8V5a2 2 0 0 0-2-2h-3", s, rect, st);
+            stroke_path(p, "M3 16v3a2 2 0 0 0 2 2h3", s, rect, st);
+            stroke_path(p, "M16 21h3a2 2 0 0 0 2-2v-3", s, rect, st);
+        }
+        Icon::Minimize => {
+            stroke_path(p, "M8 3v3a2 2 0 0 1-2 2H3", s, rect, st);
+            stroke_path(p, "M21 8h-3a2 2 0 0 1-2-2V3", s, rect, st);
+            stroke_path(p, "M3 16h3a2 2 0 0 1 2 2v3", s, rect, st);
+            stroke_path(p, "M16 21v-3a2 2 0 0 1 2-2h3", s, rect, st);
         }
     }
 }

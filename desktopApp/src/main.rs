@@ -43,7 +43,6 @@ enum Phase {
 enum Modal {
     Settings,
     About,
-    FirstRun,
 }
 
 enum Msg {
@@ -117,6 +116,7 @@ struct App {
     cover_tx: std::sync::mpsc::Sender<(i64, Option<Vec<u8>>)>,
     cover_rx: Receiver<(i64, Option<Vec<u8>>)>,
     scroll: f32,
+    content_h: f32,
     sidebar_scroll: f32,
     transfer_scroll: f32,
     selected: BTreeSet<String>,
@@ -138,6 +138,8 @@ struct App {
     player_title: String,
     player_error: Option<String>,
     player_hidden: bool,
+    player_fullscreen: bool,
+    player_controls_at: f64,
     track_menu: Option<String>,
     pending_play: Option<String>,
     streams: Vec<external::Stream>,
@@ -178,6 +180,7 @@ impl App {
             cover_tx,
             cover_rx,
             scroll: 0.0,
+            content_h: 0.0,
             sidebar_scroll: 0.0,
             transfer_scroll: 0.0,
             selected: BTreeSet::new(),
@@ -200,6 +203,8 @@ impl App {
             player_title: String::new(),
             player_error: None,
             player_hidden: true,
+            player_fullscreen: false,
+            player_controls_at: 0.0,
             track_menu: None,
             pending_play: None,
             streams: Vec::new(),
@@ -1145,25 +1150,6 @@ impl App {
             self.profile_menu = false;
         }
 
-        rx -= 32.0;
-        let help_r = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, help_r, ui.scope_id().with("btn-first-run"), Icon::Question, MUTED(), true, "Primeiros passos").clicked() {
-            self.modal = Some(Modal::FirstRun);
-        }
-        rx -= 36.0;
-
-        let about_r = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, about_r, ui.scope_id().with("btn-about"), Icon::Info, MUTED(), true, "Sobre o AniGUI").clicked() {
-            self.modal = Some(Modal::About);
-        }
-        rx -= 36.0;
-
-        let set_r = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, set_r, ui.scope_id().with("btn-settings"), Icon::Settings, MUTED(), true, "Configurações").clicked() {
-            self.settings_backup = Some(self.settings.clone());
-            self.settings_error = None;
-            self.modal = Some(Modal::Settings);
-        }
         rx -= 12.0;
 
         // Catálogo: troca a navegação por pastas pela visão de catálogo.
@@ -1193,21 +1179,23 @@ impl App {
         p.rect_filled(toggle_box, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
         let grid_btn = Rect::from_min_size(toggle_box.min + vec2(4.0, 4.0), vec2(32.0, 32.0));
         let list_btn = grid_btn.translate(vec2(36.0, 0.0));
+        let locked = self.catalog_mode;
         let grid_resp = ui
             .interact(grid_btn, ui.scope_id().with("view-grid"), Sense::click())
-            .on_hover_text("Modo Grade");
+            .on_hover_text(if locked { "Grade travada no modo catálogo" } else { "Modo Grade" });
         let list_resp = ui
             .interact(list_btn, ui.scope_id().with("view-list"), Sense::click())
-            .on_hover_text("Modo Lista");
-        if grid_resp.clicked() {
+            .on_hover_text(if locked { "Lista indisponível no modo catálogo" } else { "Modo Lista" });
+        if !locked && grid_resp.clicked() {
             self.view = View::Grid;
         }
-        if list_resp.clicked() {
+        if !locked && list_resp.clicked() {
             self.view = View::List;
         }
+        let shown_view = if locked { View::Grid } else { self.view };
         for (btn_rect, active, icon, resp) in [
-            (grid_btn, self.view == View::Grid, Icon::Grid, &grid_resp),
-            (list_btn, self.view == View::List, Icon::List, &list_resp),
+            (grid_btn, shown_view == View::Grid, Icon::Grid, &grid_resp),
+            (list_btn, shown_view == View::List, Icon::List, &list_resp),
         ] {
             if active {
                 p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), PRIMARY());
@@ -1618,6 +1606,55 @@ impl App {
         }
     }
 
+    /// Roda do mouse e arrasto com o botão do meio (como no navegador).
+    fn handle_scroll(&mut self, ui: &egui::Ui, rect: Rect, max_scroll: f32) {
+        if !ui.rect_contains_pointer(rect) {
+            return;
+        }
+        let (wheel, middle, delta) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta.y,
+                i.pointer.middle_down(),
+                i.pointer.delta().y,
+            )
+        });
+        if middle && delta != 0.0 {
+            self.scroll = (self.scroll - delta).clamp(0.0, max_scroll);
+        }
+        if wheel != 0.0 {
+            self.scroll = (self.scroll - wheel).clamp(0.0, max_scroll);
+        }
+    }
+
+    fn explorer_scrollbar(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
+        let view = rect.height();
+        if self.content_h <= view + 1.0 || view <= 1.0 {
+            return;
+        }
+        let max_scroll = self.content_h - view;
+        let track = Rect::from_min_max(
+            pos2(rect.right() - 8.0, rect.top() + 2.0),
+            pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+        );
+        let thumb_h = (view / self.content_h * view).clamp(30.0, view);
+        let ratio = (self.scroll / max_scroll).clamp(0.0, 1.0);
+        let thumb = Rect::from_min_size(
+            pos2(track.left(), track.top() + ratio * (track.height() - thumb_h)),
+            vec2(track.width(), thumb_h),
+        );
+        let hit = Rect::from_min_max(pos2(rect.right() - 14.0, rect.top()), rect.max);
+        let resp = ui.interact(hit, ui.scope_id().with("explorer-scrollbar"), Sense::click_and_drag());
+        if (resp.dragged() || resp.clicked()) && track.height() > thumb_h {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let rel = ((pos.y - track.top() - thumb_h * 0.5) / (track.height() - thumb_h)).clamp(0.0, 1.0);
+                self.scroll = rel * max_scroll;
+            }
+        }
+        let active = resp.hovered() || resp.dragged();
+        p.rect_filled(track, CornerRadius::same(3), if active { SURFACE_ELEVATED() } else { SECONDARY_HALF() });
+        p.rect_filled(thumb, CornerRadius::same(3), if active { FOREGROUND() } else { MUTED() });
+    }
+
     fn explorer_content(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
         let inner = rect.shrink(16.0);
         if inner.width() <= 40.0 || inner.height() <= 40.0 {
@@ -1626,10 +1663,12 @@ impl App {
 
         match &self.phase {
             Phase::Loading => {
+                self.content_h = 0.0;
                 centered(p, inner.center().x, inner.center().y - 10.0, "Carregando…");
                 return;
             }
             Phase::Error(e) => {
+                self.content_h = 0.0;
                 let msg = format!("Falhou: {e}");
                 centered(p, inner.center().x, inner.center().y - 30.0, &msg);
                 let btn = Rect::from_center_size(pos2(inner.center().x, inner.center().y + 18.0), vec2(160.0, 36.0));
@@ -1643,15 +1682,18 @@ impl App {
 
         if self.search_page {
             self.search_results(ui, p, inner);
+            self.explorer_scrollbar(ui, p, inner);
             return;
         }
         if self.catalog_mode {
             self.catalog_content(ui, p, inner);
+            self.explorer_scrollbar(ui, p, inner);
             return;
         }
 
         if let Some(listing) = self.listing.take() {
             if listing.files.is_empty() {
+                self.content_h = 0.0;
                 icons::draw(
                     p,
                     Rect::from_center_size(pos2(inner.center().x, inner.center().y - 24.0), vec2(32.0, 32.0)),
@@ -1668,15 +1710,18 @@ impl App {
             }
             self.listing = Some(listing);
         }
+        self.explorer_scrollbar(ui, p, inner);
     }
 
     fn catalog_content(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
         if let Some((done, total)) = self.catalog_progress {
+            self.content_h = 0.0;
             centered(p, rect.center().x, rect.center().y - 10.0, &format!("Carregando catálogo… {done}/{total}"));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
         if let Some(err) = &self.catalog_error {
+            self.content_h = 0.0;
             let msg = format!("Catálogo indisponível: {}", truncate(err, 60));
             centered(p, rect.center().x, rect.center().y - 30.0, &msg);
             let btn = Rect::from_center_size(pos2(rect.center().x, rect.center().y + 16.0), vec2(150.0, 36.0));
@@ -1779,6 +1824,7 @@ impl App {
 
     fn catalog_grid(&mut self, ui: &mut egui::Ui, p: &egui::Painter, clip: Rect, entries: &[catalog::Entry]) {
         if entries.is_empty() {
+            self.content_h = 0.0;
             centered(p, clip.center().x, clip.center().y - 10.0, "Nenhum resultado encontrado");
             return;
         }
@@ -1790,11 +1836,8 @@ impl App {
         let rows = (entries.len() + cols - 1) / cols;
         let total_h = rows as f32 * (card_h + gap);
 
-        if ui.rect_contains_pointer(clip) {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            let max_scroll = (total_h - clip.height()).max(0.0);
-            self.scroll = (self.scroll - dy).clamp(0.0, max_scroll);
-        }
+        self.content_h = total_h;
+        self.handle_scroll(ui, clip, (total_h - clip.height()).max(0.0));
 
         let clipped = p.with_clip_rect(p.clip_rect().intersect(clip));
         let cp = &clipped;
@@ -1879,12 +1922,8 @@ impl App {
         let card_w = (clip.width() - gap * (cols as f32 - 1.0)) / cols as f32;
         let total_rows = (files.len() + cols - 1) / cols;
         let total_h = total_rows as f32 * (82.0 + gap);
-
-        if ui.rect_contains_pointer(clip) {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            let max_scroll = (total_h - clip.height()).max(0.0);
-            self.scroll = (self.scroll - dy).clamp(0.0, max_scroll);
-        }
+        self.content_h = total_h + 8.0;
+        self.handle_scroll(ui, clip, (total_h - clip.height()).max(0.0));
 
         let clipped = p.with_clip_rect(p.clip_rect().intersect(clip));
         let p = &clipped;
@@ -2014,11 +2053,8 @@ impl App {
 
     fn table(&mut self, ui: &mut egui::Ui, p: &egui::Painter, clip: Rect, files: &[FileInfo]) {
         let height = 44.5 + 49.0 * files.len() as f32;
-        if ui.rect_contains_pointer(clip) {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            let max_scroll = (height - clip.height()).max(0.0);
-            self.scroll = (self.scroll - dy).clamp(0.0, max_scroll);
-        }
+        self.content_h = height;
+        self.handle_scroll(ui, clip, (height - clip.height()).max(0.0));
         let outer = Rect::from_min_size(pos2(clip.left(), clip.top() - self.scroll), vec2(clip.width(), height));
         let clipped = p.with_clip_rect(p.clip_rect().intersect(clip));
         let p = &clipped;
@@ -2184,31 +2220,83 @@ impl App {
         }
     }
 
+    fn set_player_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.player_fullscreen = on;
+        self.player_controls_at = ctx.input(|i| i.time);
+        self.track_menu = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
     fn player_overlay(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
         let Some(player) = self.player.clone() else { return };
         if self.player_hidden || self.show_connect_modal() {
             return;
         }
-        p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
-        let card = Rect::from_center_size(
-            full.center(),
-            vec2((full.width() - 80.0).min(1000.0), (full.height() - 80.0).min(700.0)),
-        );
-        draw_panel(p, card, RADIUS_CARD);
+        let now = ui.input(|i| i.time);
+        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) || ui.input(|i| i.pointer.any_down()) {
+            self.player_controls_at = now;
+        }
+        if !self.player_fullscreen {
+            self.player_controls_at = now;
+        }
+        let fullscreen = self.player_fullscreen;
+        let controls_visible =
+            !fullscreen || now - self.player_controls_at < 2.5 || self.track_menu.is_some();
 
-        text(p, pos2(card.left() + 20.0, card.top() + 18.0), &truncate(&self.player_title, 70), font(18.0, 600), FOREGROUND());
-        let close = Rect::from_min_size(pos2(card.right() - 48.0, card.top() + 12.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, close, ui.scope_id().with("player-close"), Icon::X, MUTED(), true, "Fechar player").clicked() {
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (space, left, right, esc, f, m) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::M),
+                )
+            });
             if let Ok(pl) = player.lock() {
-                pl.stop();
+                if space {
+                    pl.toggle_pause();
+                }
+                if left {
+                    pl.skip(-10.0);
+                }
+                if right {
+                    pl.skip(10.0);
+                }
+                if m {
+                    pl.toggle_mute();
+                }
             }
-            self.player_hidden = true;
-            return;
+            if f {
+                self.set_player_fullscreen(ui.ctx(), !fullscreen);
+            }
+            if esc && fullscreen {
+                self.set_player_fullscreen(ui.ctx(), false);
+            }
         }
 
+        let card = if fullscreen {
+            full
+        } else {
+            Rect::from_center_size(
+                full.center(),
+                vec2((full.width() - 80.0).min(1100.0), (full.height() - 80.0).min(760.0)),
+            )
+        };
+        if fullscreen {
+            p.rect_filled(full, CornerRadius::ZERO, Color32::BLACK);
+        } else {
+            p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
+            draw_panel(p, card, RADIUS_CARD);
+        }
+
+        let controls_h = 112.0;
+        let top = if fullscreen { card.top() } else { card.top() + 52.0 };
+        let avail_bottom = if fullscreen { card.bottom() } else { card.bottom() - controls_h };
         let avail = Rect::from_min_max(
-            pos2(card.left() + 16.0, card.top() + 56.0),
-            pos2(card.right() - 16.0, card.bottom() - 72.0),
+            pos2(card.left() + 16.0, top),
+            pos2(card.right() - 16.0, avail_bottom),
         );
         let (vw, vh) = if avail.width() / avail.height() > 16.0 / 9.0 {
             (avail.height() * 16.0 / 9.0, avail.height())
@@ -2216,7 +2304,15 @@ impl App {
             (avail.width(), avail.width() * 9.0 / 16.0)
         };
         let video = Rect::from_center_size(avail.center(), vec2(vw.max(1.0), vh.max(1.0)));
-        p.rect_filled(video, CornerRadius::same(6), Color32::BLACK);
+        p.rect_filled(video, CornerRadius::same(if fullscreen { 0 } else { 6 }), Color32::BLACK);
+
+        let video_resp = ui.interact(video, ui.scope_id().with("player-video"), Sense::click());
+        if video_resp.clicked() && fullscreen {
+            if let Ok(pl) = player.lock() {
+                pl.toggle_pause();
+            }
+            self.player_controls_at = now;
+        }
 
         let cb_player = player.clone();
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
@@ -2226,89 +2322,276 @@ impl App {
         });
         ui.painter().add(egui::PaintCallback { rect: video, callback: Arc::new(callback) });
 
-        let (pos, dur, paused, err) = match player.lock() {
-            Ok(pl) => (pl.time_pos(), pl.duration(), pl.paused(), pl.error.clone()),
-            Err(_) => (0.0, 0.0, false, Some("player travado".to_owned())),
+        // Título depois do vídeo: em tela cheia ele fica sobre a imagem.
+        if controls_visible || !fullscreen {
+            if fullscreen {
+                p.rect_filled(
+                    Rect::from_min_size(card.min, vec2(card.width(), 58.0)),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_premultiplied(0, 0, 0, 150),
+                );
+            }
+            text(
+                p,
+                pos2(card.left() + 20.0, card.top() + 18.0),
+                &truncate(&self.player_title, 80),
+                font(18.0, 600),
+                FOREGROUND(),
+            );
+        }
+
+        let (pos, dur, paused, err, volume, muted) = match player.lock() {
+            Ok(pl) => (
+                pl.time_pos(),
+                pl.duration(),
+                pl.paused(),
+                pl.error.clone(),
+                pl.volume(),
+                pl.muted(),
+            ),
+            Err(_) => (0.0, 0.0, false, Some("player travado".to_owned()), 100.0, false),
         };
-        let cy = card.bottom() - 44.0;
-        let pp = Rect::from_min_size(pos2(card.left() + 16.0, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(
-            ui,
-            p,
-            pp,
-            ui.scope_id().with("player-pause"),
-            if paused { Icon::Play } else { Icon::Pause },
-            FOREGROUND(),
-            true,
-            if paused { "Reproduzir" } else { "Pausar" },
-        )
-        .clicked()
-        {
-            if let Ok(pl) = player.lock() {
-                pl.toggle_pause();
+
+        if controls_visible {
+            let bar = Rect::from_min_max(pos2(card.left(), card.bottom() - controls_h), card.max);
+            if fullscreen {
+                p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgba_premultiplied(0, 0, 0, 205));
+            } else {
+                p.rect_filled(
+                    bar,
+                    CornerRadius { nw: 0, ne: 0, sw: RADIUS_CARD, se: RADIUS_CARD },
+                    SURFACE(),
+                );
+                p.hline(bar.left()..=bar.right(), bar.top(), Stroke::new(1.0, BORDER_HALF()));
             }
-        }
-        let time = format!("{} / {}", mmss(pos), mmss(dur));
-        text(p, pos2(card.left() + 60.0, cy - 9.0), &time, font(12.0, 500), MUTED());
-        let slider = Rect::from_min_size(pos2(card.left() + 170.0, cy - 12.0), vec2((card.width() - 430.0).max(80.0), 24.0));
-        let mut value = pos as f32;
-        let resp = ui.put(
-            slider,
-            egui::Slider::new(&mut value, 0.0..=dur.max(1.0) as f32).show_value(false),
-        );
-        if resp.changed() {
-            if let Ok(pl) = player.lock() {
-                pl.seek(value as f64);
+
+            if let Some(e) = &err {
+                text(p, pos2(card.left() + 18.0, bar.top() + 6.0), &truncate(e, 90), font(11.0, 400), DESTRUCTIVE());
             }
+
+            // Tempo e progresso.
+            let time_y = bar.top() + 30.0;
+            text(p, pos2(card.left() + 18.0, time_y), &mmss(pos), font(12.0, 500), FOREGROUND());
+            let total = mmss(dur);
+            let tw = text_width_p(p, &total, font(12.0, 500));
+            text(p, pos2(card.right() - 18.0 - tw, time_y), &total, font(12.0, 500), MUTED());
+            let slider = Rect::from_min_size(
+                pos2(card.left() + 82.0, time_y - 7.0),
+                vec2((card.width() - 200.0 - 42.0).max(80.0), 22.0),
+            );
+            let mut value = pos as f32;
+            let resp = ui.put(slider, egui::Slider::new(&mut value, 0.0..=dur.max(1.0) as f32).show_value(false));
+            if resp.changed() {
+                if let Ok(pl) = player.lock() {
+                    pl.seek(value as f64);
+                }
+            }
+
+            // Transporte.
+            let row_y = bar.top() + 72.0;
+            let pp = Rect::from_min_size(pos2(card.left() + 16.0, row_y - 16.0), vec2(34.0, 32.0));
+            if icon_button(
+                ui,
+                p,
+                pp,
+                ui.scope_id().with("player-play"),
+                if paused { Icon::Play } else { Icon::Pause },
+                FOREGROUND(),
+                true,
+                if paused { "Reproduzir (espaço)" } else { "Pausar (espaço)" },
+            )
+            .clicked()
+            {
+                if let Ok(pl) = player.lock() {
+                    pl.toggle_pause();
+                }
+            }
+            let back = Rect::from_min_size(pos2(card.left() + 56.0, row_y - 14.0), vec2(48.0, 28.0));
+            if secondary_button(ui, p, back, ui.scope_id().with("player-back"), "-10s", true, "Voltar 10s").clicked() {
+                if let Ok(pl) = player.lock() {
+                    pl.skip(-10.0);
+                }
+            }
+            let fwd = Rect::from_min_size(pos2(card.left() + 108.0, row_y - 14.0), vec2(48.0, 28.0));
+            if secondary_button(ui, p, fwd, ui.scope_id().with("player-fwd"), "+10s", true, "Avançar 10s").clicked() {
+                if let Ok(pl) = player.lock() {
+                    pl.skip(10.0);
+                }
+            }
+            let mute_r = Rect::from_min_size(pos2(card.left() + 164.0, row_y - 14.0), vec2(64.0, 28.0));
+            if secondary_button(
+                ui,
+                p,
+                mute_r,
+                ui.scope_id().with("player-mute"),
+                if muted { "Mudo" } else { "Som" },
+                true,
+                "Mudo (M)",
+            )
+            .clicked()
+            {
+                if let Ok(pl) = player.lock() {
+                    pl.toggle_mute();
+                }
+            }
+            let vol_r = Rect::from_min_size(pos2(card.left() + 236.0, row_y - 10.0), vec2(84.0, 20.0));
+            let mut vol = volume as f32;
+            if ui.put(vol_r, egui::Slider::new(&mut vol, 0.0..=150.0).show_value(false)).changed() {
+                if let Ok(pl) = player.lock() {
+                    pl.set_volume(vol as f64);
+                }
+            }
+
+            // Direita: faixas, velocidade, tela cheia, fechar.
+            let mut rx = card.right() - 16.0;
+            rx -= 34.0;
+            let close = Rect::from_min_size(pos2(rx, row_y - 16.0), vec2(34.0, 32.0));
+            if icon_button(ui, p, close, ui.scope_id().with("player-close"), Icon::X, MUTED(), true, "Fechar player").clicked() {
+                if fullscreen {
+                    self.set_player_fullscreen(ui.ctx(), false);
+                }
+                if let Ok(pl) = player.lock() {
+                    pl.stop();
+                }
+                self.player_hidden = true;
+                self.track_menu = None;
+                return;
+            }
+            rx -= 42.0;
+            let fs_r = Rect::from_min_size(pos2(rx, row_y - 16.0), vec2(34.0, 32.0));
+            if icon_button(
+                ui,
+                p,
+                fs_r,
+                ui.scope_id().with("player-fs"),
+                if fullscreen { Icon::Minimize } else { Icon::Maximize },
+                FOREGROUND(),
+                true,
+                if fullscreen { "Sair da tela cheia (F)" } else { "Tela cheia (F)" },
+            )
+            .clicked()
+            {
+                self.set_player_fullscreen(ui.ctx(), !fullscreen);
+            }
+            rx -= 66.0;
+            let speed_r = Rect::from_min_size(pos2(rx, row_y - 14.0), vec2(62.0, 28.0));
+            let speed_label = format!("{:.2}x", player.lock().map(|pl| pl.speed()).unwrap_or(1.0));
+            if secondary_button(ui, p, speed_r, ui.scope_id().with("player-speed"), &speed_label, true, "Velocidade").clicked() {
+                self.track_menu = if self.track_menu.as_deref() == Some("speed") { None } else { Some("speed".to_owned()) };
+            }
+            rx -= 8.0;
+            rx -= 96.0;
+            let sub_r = Rect::from_min_size(pos2(rx, row_y - 14.0), vec2(92.0, 28.0));
+            if secondary_button(ui, p, sub_r, ui.scope_id().with("player-sub"), "Legendas", true, "Legendas").clicked() {
+                self.track_menu = if self.track_menu.as_deref() == Some("sub") { None } else { Some("sub".to_owned()) };
+            }
+            rx -= 8.0;
+            rx -= 96.0;
+            let audio_r = Rect::from_min_size(pos2(rx, row_y - 14.0), vec2(92.0, 28.0));
+            if secondary_button(ui, p, audio_r, ui.scope_id().with("player-audio"), "Áudio", true, "Áudio").clicked() {
+                self.track_menu = if self.track_menu.as_deref() == Some("audio") { None } else { Some("audio".to_owned()) };
+            }
+
+            if let Some(kind) = self.track_menu.clone() {
+                let anchor = match kind.as_str() {
+                    "audio" => audio_r,
+                    "sub" => sub_r,
+                    _ => speed_r,
+                };
+                self.player_menu_ui(ui, p, &player, &kind, anchor, card);
+            }
+        } else if fullscreen && ui.input(|i| i.pointer.any_click()) {
+            self.player_controls_at = now;
         }
 
-        // Faixas de áudio/legenda: o legado não tinha, mas o mpv já expõe.
-        let audio_btn = Rect::from_min_size(pos2(card.right() - 260.0, cy - 16.0), vec2(120.0, 32.0));
-        if secondary_button(ui, p, audio_btn, ui.scope_id().with("player-audio"), "Áudio", true, "Faixa de áudio").clicked() {
-            self.track_menu = if self.track_menu.as_deref() == Some("audio") { None } else { Some("audio".to_owned()) };
-        }
-        let sub_btn = Rect::from_min_size(pos2(card.right() - 132.0, cy - 16.0), vec2(120.0, 32.0));
-        if secondary_button(ui, p, sub_btn, ui.scope_id().with("player-sub"), "Legendas", true, "Faixa de legenda").clicked() {
-            self.track_menu = if self.track_menu.as_deref() == Some("sub") { None } else { Some("sub".to_owned()) };
-        }
-
-        if let Some(kind) = self.track_menu.clone() {
-            let tracks: Vec<player::Track> = player.lock().map(|pl| pl.tracks()).unwrap_or_default();
-            let list: Vec<player::Track> = tracks.into_iter().filter(|t| t.kind == kind).collect();
-            let anchor = if kind == "audio" { audio_btn } else { sub_btn };
-            let rows = list.len().max(1);
-            let pw = 280.0;
-            let ph = rows as f32 * 34.0 + 16.0;
-            let panel = Rect::from_min_size(pos2(anchor.right() - pw, anchor.top() - ph - 6.0), vec2(pw, ph));
-            p.rect_filled(panel.translate(vec2(0.0, 3.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
-            p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
-            p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
-            for (i, track) in list.iter().enumerate() {
-                let row = Rect::from_min_size(pos2(panel.left() + 8.0, panel.top() + 8.0 + i as f32 * 34.0), vec2(pw - 16.0, 32.0));
-                let r = ui.interact(row, ui.scope_id().with(("track", i)), Sense::click());
-                if r.hovered() {
-                    p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
-                }
-                text(p, pos2(row.left() + 30.0, row.center().y - 9.0), &truncate(&track.label(), 30), font(13.0, 500), FOREGROUND());
-                if track.selected {
-                    icons::draw(p, Rect::from_center_size(pos2(row.left() + 14.0, row.center().y), vec2(14.0, 14.0)), Icon::Check, PRIMARY(), 2.0);
-                }
-                if r.clicked() {
-                    if let Ok(pl) = player.lock() {
-                        pl.set_track(&kind, track.id);
-                    }
-                    self.track_menu = None;
-                }
-            }
-            if list.is_empty() {
-                text(p, pos2(panel.left() + 14.0, panel.top() + 16.0), "Nenhuma faixa disponível", font(12.0, 400), MUTED());
-            }
-        }
-        if let Some(e) = err {
-            text(p, pos2(card.left() + 170.0, card.bottom() - 28.0), &truncate(&e, 80), font(11.0, 400), DESTRUCTIVE());
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
     }
+
+    fn player_menu_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &egui::Painter,
+        player: &player::SharedPlayer,
+        kind: &str,
+        anchor: Rect,
+        bounds: Rect,
+    ) {
+        let mut rows: Vec<(String, f64, bool)> = Vec::new();
+        if kind == "speed" {
+            let current = player.lock().map(|pl| pl.speed()).unwrap_or(1.0);
+            for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                rows.push((format!("{speed}x"), speed, (current - speed).abs() < 0.01));
+            }
+        } else {
+            let tracks = player.lock().map(|pl| pl.tracks()).unwrap_or_default();
+            let selected = tracks.iter().find(|t| t.kind == kind && t.selected).map(|t| t.id);
+            if kind == "sub" {
+                rows.push(("Desativadas".to_owned(), -1.0, selected.is_none()));
+            }
+            for track in tracks.into_iter().filter(|t| t.kind == kind) {
+                rows.push((track.label(), track.id as f64, track.selected));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(("Nenhuma faixa disponível".to_owned(), -2.0, false));
+        }
+        let w = 280.0;
+        let row_h = 34.0;
+        let h = rows.len() as f32 * row_h + 16.0;
+        let x = (anchor.right() - w).max(bounds.left() + 8.0);
+        let y = (anchor.top() - h - 8.0).max(bounds.top() + 8.0);
+        let panel = Rect::from_min_size(pos2(x, y), vec2(w, h));
+        p.rect_filled(panel.translate(vec2(0.0, 3.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+        let click_outside = ui.input(|i| i.pointer.any_click())
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .map(|pos| !panel.contains(pos) && !anchor.contains(pos))
+                .unwrap_or(false);
+        for (i, (label, value, current)) in rows.iter().enumerate() {
+            let row = Rect::from_min_size(
+                pos2(panel.left() + 8.0, panel.top() + 8.0 + i as f32 * row_h),
+                vec2(w - 16.0, row_h - 2.0),
+            );
+            let r = ui.interact(row, ui.scope_id().with(("pm", kind, i)), Sense::click());
+            if r.hovered() {
+                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
+            }
+            text(
+                p,
+                pos2(row.left() + 6.0, row.center().y - 9.0),
+                &truncate(label, 32),
+                font(13.0, 500),
+                FOREGROUND(),
+            );
+            if *current {
+                icons::draw(
+                    p,
+                    Rect::from_center_size(pos2(row.right() - 10.0, row.center().y), vec2(14.0, 14.0)),
+                    Icon::Check,
+                    PRIMARY(),
+                    2.0,
+                );
+            }
+            if r.clicked() && *value > -1.5 {
+                if let Ok(pl) = player.lock() {
+                    if kind == "speed" {
+                        pl.set_speed(*value);
+                    } else if *value < 0.0 {
+                        pl.disable_track(kind);
+                    } else {
+                        pl.set_track(kind, *value as i64);
+                    }
+                }
+                self.track_menu = None;
+            }
+        }
+        if click_outside {
+            self.track_menu = None;
+        }
+    }
+
 
     fn transfer_panel(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
         draw_panel(p, rect, RADIUS_CARD);
@@ -2557,9 +2840,8 @@ impl App {
         p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
         let w = 520.0_f32.min(full.width() - 32.0);
         let h = match modal {
-            Modal::Settings => 612.0_f32.min(full.height() - 40.0),
+            Modal::Settings => 560.0_f32.min(full.height() - 40.0),
             Modal::About => 470.0_f32.min(full.height() - 40.0),
-            Modal::FirstRun => 300.0,
         };
         let card = Rect::from_center_size(full.center(), vec2(w, h));
         draw_panel(p, card, RADIUS_CARD);
@@ -2684,17 +2966,6 @@ impl App {
                 }
                 y += 62.0;
 
-                let chk_hit = Rect::from_min_size(pos2(card.left() + 24.0, y), vec2(28.0, 28.0));
-                let chk_vis = Rect::from_center_size(chk_hit.center(), vec2(20.0, 20.0));
-                let checked = self.settings.catalog;
-                if draw_checkbox(ui, p, chk_hit, chk_vis, ui.scope_id().with("catalog-toggle"), checked) {
-                    self.settings.catalog = !checked;
-                }
-                paint_checkbox(p, chk_vis, self.settings.catalog);
-                text(p, pos2(card.left() + 58.0, y + 5.0), "Abrir no modo catálogo", font(13.0, 500), FOREGROUND());
-                text(p, pos2(card.left() + 58.0, y + 24.0), "Busca local no catálogo do Anitsu, sem varrer o acervo.", font(11.0, 400), MUTED());
-                y += 56.0;
-
                 if let Some(err) = &self.settings_error {
                     text(p, pos2(card.left() + 24.0, y), &truncate(err, 60), font(12.0, 400), DESTRUCTIVE());
                 }
@@ -2757,27 +3028,6 @@ impl App {
 
                 let ok_btn = Rect::from_min_size(pos2(card.right() - 124.0, card.bottom() - 56.0), vec2(100.0, 36.0));
                 if primary_button(ui, p, ok_btn, ui.scope_id().with("about-ok"), "Fechar", true, "Fechar").clicked() {
-                    self.modal = None;
-                }
-            }
-            Modal::FirstRun => {
-                text(p, pos2(card.left() + 24.0, card.top() + 20.0), "Bem-vindo ao AniGUI", font(20.0, 600), FOREGROUND());
-                text(p, pos2(card.left() + 24.0, card.top() + 48.0), "Resumo rápido de como o app funciona:", font(13.0, 400), MUTED());
-
-                let items = [
-                    ("1. Login", "Autenticação OAuth via Discord; a sessão fica protegida no cofre do sistema."),
-                    ("2. Destino", "Os arquivos são salvos na pasta Downloads\\AniGUI com nome único."),
-                    ("3. Downloads", "Clique em um arquivo para baixar com retomada automática (.part)."),
-                ];
-                let mut y = card.top() + 84.0;
-                for (title_s, desc_s) in items {
-                    text(p, pos2(card.left() + 24.0, y), title_s, font(14.0, 600), PRIMARY());
-                    text(p, pos2(card.left() + 24.0, y + 20.0), desc_s, font(12.0, 400), FOREGROUND());
-                    y += 48.0;
-                }
-
-                let ok_btn = Rect::from_min_size(pos2(card.right() - 124.0, card.bottom() - 56.0), vec2(100.0, 36.0));
-                if primary_button(ui, p, ok_btn, ui.scope_id().with("firstrun-ok"), "Entendi", true, "Fechar").clicked() {
                     self.modal = None;
                 }
             }
@@ -3215,7 +3465,7 @@ impl eframe::App for App {
         self.canvas(ui);
 
         if let Some(left) = self.frames_left.as_mut() {
-            let shot_at = if self.demo { 120 } else { 8 };
+            let shot_at = if self.demo { 120 } else { 240 };
             if *left == shot_at && !self.screenshot_sent {
                 self.screenshot_sent = true;
                 if std::env::var_os("ANIGUI_SCREENSHOT").is_some() {
@@ -3242,6 +3492,12 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+fn window_icon() -> Option<Arc<egui::IconData>> {
+    let img = image::load_from_memory(include_bytes!("../assets/anigui.png")).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData { rgba: img.into_raw(), width, height }))
 }
 
 fn columns_for_width(width: f32) -> usize {
@@ -3647,11 +3903,15 @@ fn main() -> eframe::Result<()> {
     let smoke = args.iter().any(|a| a == "--smoke");
     let demo = args.iter().any(|a| a == "--demo");
     let view = if args.iter().any(|a| a == "--list") { View::List } else { View::Grid };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1296.0, 886.0])
+        .with_min_inner_size([720.0, 560.0])
+        .with_title("AniGUI");
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1296.0, 886.0])
-            .with_min_inner_size([720.0, 560.0])
-            .with_title("AniGUI"),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

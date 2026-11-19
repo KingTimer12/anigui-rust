@@ -298,6 +298,20 @@ impl Player {
         (code == 0).then_some(value)
     }
 
+    fn get_flag(&self, name: &str) -> Option<bool> {
+        let key = CString::new(name).ok()?;
+        let mut value: c_int = 0;
+        let code = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                key.as_ptr(),
+                3,
+                (&mut value as *mut c_int) as *mut c_void,
+            )
+        };
+        (code == 0).then_some(value != 0)
+    }
+
     pub fn time_pos(&self) -> f64 {
         self.get_double("time-pos").unwrap_or(0.0)
     }
@@ -306,12 +320,45 @@ impl Player {
         self.get_double("duration").unwrap_or(0.0)
     }
 
+    pub fn volume(&self) -> f64 {
+        self.get_double("volume").unwrap_or(100.0)
+    }
+
+    pub fn set_volume(&self, value: f64) {
+        let value = value.clamp(0.0, 150.0);
+        self.command(&["set", "volume", &format!("{value:.0}")]);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.get_flag("mute").unwrap_or(false)
+    }
+
+    pub fn toggle_mute(&self) {
+        self.command(&["set", "mute", if self.muted() { "no" } else { "yes" }]);
+    }
+
     pub fn paused(&self) -> bool {
-        self.get_double("pause").unwrap_or(0.0) != 0.0
+        self.get_flag("pause").unwrap_or(false)
+    }
+
+    pub fn set_pause(&self, paused: bool) {
+        self.command(&["set", "pause", if paused { "yes" } else { "no" }]);
     }
 
     pub fn toggle_pause(&self) {
-        self.command(&["cycle", "pause"]);
+        self.set_pause(!self.paused());
+    }
+
+    pub fn skip(&self, seconds: f64) {
+        self.command(&["seek", &format!("{seconds:.0}"), "relative"]);
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        self.command(&["set", "speed", &format!("{speed}")]);
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.get_double("speed").unwrap_or(1.0)
     }
 
     pub fn seek(&self, seconds: f64) {
@@ -344,6 +391,11 @@ impl Player {
         let prop = if kind == "audio" { "aid" } else { "sid" };
         let value = id.to_string();
         self.command(&["set", prop, &value]);
+    }
+
+    pub fn disable_track(&self, kind: &str) {
+        let prop = if kind == "audio" { "aid" } else { "sid" };
+        self.command(&["set", prop, "no"]);
     }
 
     fn get_json(&self, name: &str) -> Option<serde_json::Value> {
