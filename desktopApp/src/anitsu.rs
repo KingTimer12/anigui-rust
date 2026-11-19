@@ -185,6 +185,7 @@ impl Client {
         dest: &std::path::Path,
         progress: &mut dyn FnMut(u64, u64),
         cancel: &std::sync::atomic::AtomicBool,
+        pause: &std::sync::atomic::AtomicBool,
     ) -> Result<u64, Error> {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
@@ -240,6 +241,7 @@ impl Client {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
+            wait_pause(cancel, pause)?;
             let n = resp.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -266,6 +268,7 @@ impl Client {
         ranges: u32,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
         cancel: &std::sync::atomic::AtomicBool,
+        pause: &std::sync::atomic::AtomicBool,
     ) -> Result<u64, Error> {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -300,6 +303,7 @@ impl Client {
                 let cookie = cookie.as_str();
                 let done = &done;
                 let cancel = &*cancel;
+                let pause = &*pause;
                 handles.push(scope.spawn(move || -> Result<(), Error> {
                     let part = part_path(dest, i);
                     let len = e - s + 1;
@@ -341,6 +345,7 @@ impl Client {
                         if cancel.load(Ordering::Relaxed) {
                             return Err(Error::Cancelled);
                         }
+                        wait_pause(cancel, pause)?;
                         let k = resp.read(&mut buf)?;
                         if k == 0 {
                             break;
@@ -407,6 +412,25 @@ fn part_path(dest: &std::path::Path, index: usize) -> std::path::PathBuf {
     let mut os = dest.as_os_str().to_owned();
     os.push(format!(".part.{index}"));
     std::path::PathBuf::from(os)
+}
+
+/// Pausa mantendo a conexão aberta; se o servidor derrubar, a próxima tentativa
+/// retoma pelo `.part`. `shortcut`: pausa longa pode custar a conexão, aceitável.
+fn wait_pause(
+    cancel: &std::sync::atomic::AtomicBool,
+    pause: &std::sync::atomic::AtomicBool,
+) -> Result<(), Error> {
+    use std::sync::atomic::Ordering;
+    while pause.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(resp: reqwest::blocking::Response) -> Result<T, Error> {
@@ -609,8 +633,9 @@ mod tests {
         let client = Client::new(&base, "a=1").unwrap();
         let dest = temp_dest("fresh");
         let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pause = std::sync::atomic::AtomicBool::new(false);
         let mut last = 0;
-        client.download("x", &dest, &mut |d, _| last = d, &cancel).unwrap();
+        client.download("x", &dest, &mut |d, _| last = d, &cancel, &pause).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert_eq!(last, data.len() as u64);
         server.join().unwrap();
@@ -625,7 +650,8 @@ mod tests {
         let part = std::path::PathBuf::from(format!("{}.part", dest.display()));
         std::fs::write(&part, &data[..5]).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        client.download("x", &dest, &mut |_, _| {}, &cancel).unwrap();
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        client.download("x", &dest, &mut |_, _| {}, &cancel, &pause).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         server.join().unwrap();
     }
@@ -639,7 +665,8 @@ mod tests {
         let part = std::path::PathBuf::from(format!("{}.part", dest.display()));
         std::fs::write(&part, &data[..5]).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        client.download("x", &dest, &mut |_, _| {}, &cancel).unwrap();
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        client.download("x", &dest, &mut |_, _| {}, &cancel, &pause).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         server.join().unwrap();
     }
@@ -656,16 +683,38 @@ mod tests {
         let client = Client::new(&base, "a=1").unwrap();
         let dest = temp_dest("parallel");
         let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pause = std::sync::atomic::AtomicBool::new(false);
         let last = AtomicU64::new(0);
         client
             .download_parallel("x", &dest, 2, &|d, _| {
                 last.store(d, Ordering::Relaxed);
-            }, &cancel)
+            }, &cancel, &pause)
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert_eq!(last.load(Ordering::Relaxed), data.len() as u64);
         assert!(!std::path::PathBuf::from(format!("{}.part.0", dest.display())).exists());
         assert!(!std::path::PathBuf::from(format!("{}.part.1", dest.display())).exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pause_holds_stream_until_released() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let data = body();
+        let (base, server) = serve(data.clone(), true);
+        let client = Client::new(&base, "a=1").unwrap();
+        let dest = temp_dest("paused");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (d, c, p) = (dest.clone(), cancel.clone(), pause.clone());
+        let worker = std::thread::spawn(move || client.download("x", &d, &mut |_, _| {}, &c, &p));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!dest.exists(), "pausado não pode concluir");
+        pause.store(false, Ordering::Relaxed);
+        worker.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
         server.join().unwrap();
     }
 
@@ -678,8 +727,9 @@ mod tests {
         let part0 = std::path::PathBuf::from(format!("{}.part.0", dest.display()));
         std::fs::write(&part0, &data[..100_000]).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pause = std::sync::atomic::AtomicBool::new(false);
         client
-            .download_parallel("x", &dest, 2, &|_, _| {}, &cancel)
+            .download_parallel("x", &dest, 2, &|_, _| {}, &cancel, &pause)
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         server.join().unwrap();
@@ -692,7 +742,8 @@ mod tests {
         let client = Client::new(&base, "a=1").unwrap();
         let dest = temp_dest("parallel-ignored");
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let result = client.download_parallel("x", &dest, 2, &|_, _| {}, &cancel);
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        let result = client.download_parallel("x", &dest, 2, &|_, _| {}, &cancel, &pause);
         assert!(matches!(result, Err(Error::RangeIgnored)));
         server.join().unwrap();
     }

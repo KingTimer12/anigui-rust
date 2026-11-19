@@ -7,6 +7,25 @@ pub struct Settings {
     pub download_dir: String,
     pub threads: u32,
     pub concurrency: u32,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// `embedded` (libmpv), `mpv` ou `vlc` (executáveis externos).
+    #[serde(default = "default_player")]
+    pub player: String,
+    #[serde(default)]
+    pub mpv_path: String,
+    #[serde(default)]
+    pub vlc_path: String,
+    #[serde(default)]
+    pub catalog: bool,
+}
+
+fn default_theme() -> String {
+    "dark".to_owned()
+}
+
+fn default_player() -> String {
+    "embedded".to_owned()
 }
 
 impl Default for Settings {
@@ -15,6 +34,11 @@ impl Default for Settings {
             download_dir: crate::downloads_dir().display().to_string(),
             threads: 1,
             concurrency: 2,
+            theme: default_theme(),
+            player: default_player(),
+            mpv_path: String::new(),
+            vlc_path: String::new(),
+            catalog: false,
         }
     }
 }
@@ -26,6 +50,14 @@ impl Settings {
         if self.download_dir.trim().is_empty() {
             self.download_dir = Settings::default().download_dir;
         }
+        if !matches!(self.player.as_str(), "embedded" | "mpv" | "vlc") {
+            self.player = default_player();
+        }
+        if !matches!(self.theme.as_str(), "dark" | "light") {
+            self.theme = default_theme();
+        }
+        self.mpv_path = self.mpv_path.trim().to_owned();
+        self.vlc_path = self.vlc_path.trim().to_owned();
         self
     }
 }
@@ -58,9 +90,17 @@ mod tests {
 
     #[test]
     fn clamps_limits_and_restores_default_dir() {
-        let s = Settings { download_dir: "  ".into(), threads: 99, concurrency: 0 }.clamped();
+        let s = Settings { download_dir: "  ".into(), threads: 99, concurrency: 0, ..Settings::default() }.clamped();
         assert_eq!(s.threads, 4);
         assert_eq!(s.concurrency, 1);
         assert_eq!(s.download_dir, Settings::default().download_dir);
+    }
+
+    #[test]
+    fn old_settings_get_new_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"download_dir":"D","threads":2,"concurrency":3}"#).unwrap();
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.player, "embedded");
+        assert!(!s.catalog);
     }
 }

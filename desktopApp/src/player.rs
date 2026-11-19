@@ -45,6 +45,8 @@ struct Api {
     set_option: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
+    get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
     render_create: unsafe extern "C" fn(*mut RenderCtx, Handle, *mut RenderParam) -> c_int,
     render: unsafe extern "C" fn(RenderCtx, *mut RenderParam) -> c_int,
     render_set_update: unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void),
@@ -97,6 +99,8 @@ unsafe fn load() -> Result<Api, String> {
         set_option: f!("mpv_set_option_string", unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int),
         command: f!("mpv_command", unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int),
         get_property: f!("mpv_get_property", unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int),
+        get_property_string: f!("mpv_get_property_string", unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char),
+        free: f!("mpv_free", unsafe extern "C" fn(*mut c_void)),
         render_create: f!("mpv_render_context_create", unsafe extern "C" fn(*mut RenderCtx, Handle, *mut RenderParam) -> c_int),
         render: f!("mpv_render_context_render", unsafe extern "C" fn(RenderCtx, *mut RenderParam) -> c_int),
         render_set_update: f!("mpv_render_context_set_update_callback", unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void)),
@@ -315,8 +319,74 @@ impl Player {
         self.command(&["seek", &v, "absolute"]);
     }
 
+    /// Faixas de áudio e legenda disponíveis, na ordem que o mpv reporta.
+    pub fn tracks(&self) -> Vec<Track> {
+        let Some(raw) = self.get_json("track-list") else { return Vec::new() };
+        let Some(list) = raw.as_array() else { return Vec::new() };
+        list.iter()
+            .filter_map(|t| {
+                let kind = t["type"].as_str()?;
+                if kind != "audio" && kind != "sub" {
+                    return None;
+                }
+                Some(Track {
+                    id: t["id"].as_i64()?,
+                    kind: kind.to_owned(),
+                    lang: t["lang"].as_str().unwrap_or("").to_owned(),
+                    title: t["title"].as_str().unwrap_or("").to_owned(),
+                    selected: t["selected"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect()
+    }
+
+    pub fn set_track(&self, kind: &str, id: i64) {
+        let prop = if kind == "audio" { "aid" } else { "sid" };
+        let value = id.to_string();
+        self.command(&["set", prop, &value]);
+    }
+
+    fn get_json(&self, name: &str) -> Option<serde_json::Value> {
+        let key = CString::new(name).ok()?;
+        let ptr = unsafe { (self.api.get_property_string)(self.handle, key.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe { (self.api.free)(ptr as *mut c_void) };
+        serde_json::from_str(&text).ok()
+    }
+
     pub fn stop(&self) {
         self.command(&["stop"]);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    /// `audio` ou `sub`.
+    pub kind: String,
+    pub lang: String,
+    pub title: String,
+    pub selected: bool,
+}
+
+impl Track {
+    pub fn label(&self) -> String {
+        let mut label = if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.lang.is_empty() {
+            self.lang.to_uppercase()
+        } else if self.kind == "audio" {
+            "Áudio".to_owned()
+        } else {
+            "Legenda".to_owned()
+        };
+        if !self.lang.is_empty() && label != self.lang.to_uppercase() {
+            label.push_str(&format!(" ({})", self.lang.to_uppercase()));
+        }
+        label
     }
 }
 

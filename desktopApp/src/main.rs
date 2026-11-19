@@ -3,13 +3,15 @@
 
 mod anitsu;
 mod auth;
+mod catalog;
+mod external;
 mod icons;
 mod player;
 mod settings;
 mod theme;
 mod vault;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -17,6 +19,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 use icons::Icon;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use theme::*;
 
@@ -49,21 +52,38 @@ enum Msg {
         listing: DirectoryListing,
         path: String,
         avatar: Option<Vec<u8>>,
+        discord_name: Option<String>,
     },
     LoggedOut,
     Failed(String),
     Searched(Result<SearchResponse, String>),
+    CatalogProgress(usize, usize),
+    CatalogReady(Vec<catalog::Entry>),
+    CatalogFailed(String),
 }
 
 #[derive(Clone)]
 struct Job {
     name: String,
+    remote: String,
+    dest: std::path::PathBuf,
     done: u64,
     total: u64,
     error: Option<String>,
     waiting: bool,
     cancelled: bool,
+    started: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    pause: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct QueueItem {
+    name: String,
+    remote: String,
+    dest: String,
+    done: u64,
+    total: u64,
 }
 
 type Jobs = Arc<Mutex<Vec<Job>>>;
@@ -84,6 +104,18 @@ struct App {
     last_query: String,
     search_at: f64,
     search: Option<SearchResponse>,
+    search_hits: Vec<catalog::Entry>,
+    search_page: bool,
+    catalog_mode: bool,
+    catalog: Option<Vec<catalog::Entry>>,
+    catalog_progress: Option<(usize, usize)>,
+    catalog_error: Option<String>,
+    catalog_rx: Option<Receiver<Msg>>,
+    catalog_letter: Option<char>,
+    covers: HashMap<i64, Option<egui::TextureHandle>>,
+    cover_failed: HashSet<i64>,
+    cover_tx: std::sync::mpsc::Sender<(i64, Option<Vec<u8>>)>,
+    cover_rx: Receiver<(i64, Option<Vec<u8>>)>,
     scroll: f32,
     sidebar_scroll: f32,
     transfer_scroll: f32,
@@ -91,8 +123,12 @@ struct App {
     favorites: Vec<String>,
     favorites_open: bool,
     modal: Option<Modal>,
+    profile_menu: bool,
+    profile_anchor: Option<Rect>,
+    discord_name: Option<String>,
     rx: Option<Receiver<Msg>>,
     jobs: Jobs,
+    queue_at: f64,
     gate: Gate,
     avatar: Option<egui::TextureHandle>,
     settings: settings::Settings,
@@ -102,12 +138,18 @@ struct App {
     player_title: String,
     player_error: Option<String>,
     player_hidden: bool,
+    track_menu: Option<String>,
     pending_play: Option<String>,
+    streams: Vec<external::Stream>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, frames_left: Option<u32>, view: View, demo: bool) -> Self {
+        let settings = settings::load();
+        theme::set_mode(theme::Mode::parse(&settings.theme));
         install(&cc.egui_ctx);
+        let catalog_mode = settings.catalog;
+        let (cover_tx, cover_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             frames_left,
             screenshot_sent: false,
@@ -123,6 +165,18 @@ impl App {
             last_query: String::new(),
             search_at: 0.0,
             search: None,
+            search_hits: Vec::new(),
+            search_page: false,
+            catalog_mode,
+            catalog: None,
+            catalog_progress: None,
+            catalog_error: None,
+            catalog_rx: None,
+            catalog_letter: None,
+            covers: HashMap::new(),
+            cover_failed: HashSet::new(),
+            cover_tx,
+            cover_rx,
             scroll: 0.0,
             sidebar_scroll: 0.0,
             transfer_scroll: 0.0,
@@ -131,29 +185,43 @@ impl App {
             favorites: if demo { vec!["Animes".to_owned()] } else { Vec::new() },
             favorites_open: true,
             modal: None,
+            profile_menu: false,
+            profile_anchor: None,
+            discord_name: None,
             rx: None,
-            jobs: Arc::new(Mutex::new(Vec::new())),
+            jobs: Arc::new(Mutex::new(if demo { Vec::new() } else { load_queue() })),
+            queue_at: 0.0,
             gate: Arc::new((Mutex::new(0), Condvar::new())),
             avatar: None,
-            settings: settings::load(),
+            settings,
             settings_backup: None,
             settings_error: None,
             player: None,
             player_title: String::new(),
             player_error: None,
             player_hidden: true,
+            track_menu: None,
             pending_play: None,
+            streams: Vec::new(),
         };
         if demo {
             app.phase = Phase::Ready;
             app.listing = Some(demo_listing());
+            app.session = Some(serde_json::json!({"user": {"id": "demo"}}));
+            app.discord_name = Some("Bryan_".to_owned());
         } else {
             app.load_start(&cc.egui_ctx);
+        }
+        if !demo {
+            // O catálogo alimenta a busca local exata; o cache de 4 h evita repetir.
+            app.load_catalog(&cc.egui_ctx);
         }
         let args: Vec<String> = std::env::args().collect();
         if let Some(path) = arg_value(&args, "--play") {
             let title = path.rsplit(['/', '\\']).next().unwrap_or("Player").to_owned();
-            app.open_player_url(&cc.egui_ctx, path, title, None);
+            if !app.external_play(Some(&path), None, &title) {
+                app.open_player_url(&cc.egui_ctx, path, title, None);
+            }
         }
         if let Some(path) = arg_value(&args, "--play-remote") {
             app.pending_play = Some(path);
@@ -172,24 +240,55 @@ impl App {
     }
 
     fn start_download(&mut self, ctx: &egui::Context, remote: String, name: String, size: i64) {
-        let Some(session) = self.session.clone() else { return };
-        let settings = self.settings.clone();
-        let gate = self.gate.clone();
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dir = std::path::PathBuf::from(&self.settings.download_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.settings_error = Some(format!("destino inválido: {e}"));
+            return;
+        }
+        let dest = unique_dest(&dir, &name);
         let idx = {
             let mut jobs = self.jobs.lock().unwrap();
             jobs.push(Job {
-                name: name.clone(),
+                name,
+                remote,
+                dest,
                 done: 0,
                 total: size.max(0) as u64,
                 error: None,
                 waiting: true,
                 cancelled: false,
-                cancel: cancel.clone(),
+                started: false,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
             jobs.len() - 1
         };
+        self.start_job(ctx, idx);
+    }
+
+    /// Inicia (ou retoma) o download do job. A pausa em andamento só alterna o flag.
+    fn start_job(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(session) = self.session.clone() else { return };
+        let (remote, dest, cancel, pause) = {
+            let jobs = self.jobs.lock().unwrap();
+            let Some(job) = jobs.get(idx) else { return };
+            if job.started {
+                return;
+            }
+            (job.remote.clone(), job.dest.clone(), job.cancel.clone(), job.pause.clone())
+        };
+        let settings = self.settings.clone();
+        let gate = self.gate.clone();
         let jobs = self.jobs.clone();
+        if let Ok(mut jobs) = jobs.lock() {
+            if let Some(job) = jobs.get_mut(idx) {
+                job.started = true;
+                job.waiting = true;
+                job.cancelled = false;
+                job.error = None;
+            }
+        }
+        pause.store(false, std::sync::atomic::Ordering::Relaxed);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             acquire(&gate, settings.concurrency.max(1) as usize);
@@ -202,9 +301,6 @@ impl App {
 
             let result = (|| -> Result<(), String> {
                 let (_, client) = session_client(session)?;
-                let dir = std::path::PathBuf::from(&settings.download_dir);
-                std::fs::create_dir_all(&dir).map_err(|e| format!("criar destino: {e}"))?;
-                let dest = unique_dest(&dir, &name);
                 let mut report = |done: u64, total: u64| {
                     if let Ok(mut jobs) = jobs.lock() {
                         if let Some(job) = jobs.get_mut(idx) {
@@ -217,13 +313,13 @@ impl App {
                 let mut result;
                 if settings.threads > 1 {
                     let cb: &(dyn Fn(u64, u64) + Send + Sync) = &report;
-                    result = client.download_parallel(&remote, &dest, settings.threads, cb, &cancel);
+                    result = client.download_parallel(&remote, &dest, settings.threads, cb, &cancel, &pause);
                     if matches!(result, Err(anitsu::Error::RangeIgnored)) {
                         clear_parallel_parts(&dest, settings.threads as usize);
-                        result = client.download(&remote, &dest, &mut report, &cancel);
+                        result = client.download(&remote, &dest, &mut report, &cancel, &pause);
                     }
                 } else {
-                    result = client.download(&remote, &dest, &mut report, &cancel);
+                    result = client.download(&remote, &dest, &mut report, &cancel, &pause);
                 }
                 match result {
                     Ok(_) => Ok(()),
@@ -233,19 +329,200 @@ impl App {
             })();
 
             release(&gate);
-            if let Err(e) = result {
-                if let Ok(mut jobs) = jobs.lock() {
-                    if let Some(job) = jobs.get_mut(idx) {
-                        if e == "__cancelled__" {
-                            job.cancelled = true;
-                        } else {
-                            job.error = Some(e);
+            if let Ok(mut jobs) = jobs.lock() {
+                if let Some(job) = jobs.get_mut(idx) {
+                    job.started = false;
+                    match result {
+                        Ok(()) => {
+                            job.done = job.total;
                         }
+                        Err(e) if e == "__cancelled__" => {
+                            job.cancelled = true;
+                            job.pause.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e) => job.error = Some(e),
                     }
                 }
             }
             ctx.request_repaint();
         });
+    }
+
+    fn load_catalog(&mut self, ctx: &egui::Context) {
+        if self.catalog.is_some() || self.catalog_rx.is_some() {
+            return;
+        }
+        if let Some(entries) = catalog::load_cache(catalog::CACHE_SECS) {
+            self.catalog = Some(entries);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.catalog_rx = Some(rx);
+        self.catalog_progress = Some((0, 0));
+        self.catalog_error = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut report = |done: usize, total: usize| {
+                let _ = tx.send(Msg::CatalogProgress(done, total));
+                ctx.request_repaint();
+            };
+            let msg = match catalog::fetch(&mut report) {
+                Ok(entries) => Msg::CatalogReady(entries),
+                Err(e) => Msg::CatalogFailed(e),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_catalog(&mut self, _ctx: &egui::Context) {
+        let Some(rx) = self.catalog_rx.take() else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::CatalogProgress(done, total)) => self.catalog_progress = Some((done, total)),
+                Ok(msg @ Msg::CatalogReady(_)) | Ok(msg @ Msg::CatalogFailed(_)) => {
+                    self.apply_catalog(msg);
+                    return;
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => {
+                    self.catalog_rx = Some(rx);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.catalog_progress = None;
+                    self.catalog_error = Some("catálogo interrompido".to_owned());
+                    return;
+                }
+            }
+        }
+    }
+
+    fn apply_catalog(&mut self, msg: Msg) {
+        match msg {
+            Msg::CatalogReady(entries) => {
+                self.catalog = Some(entries);
+                self.catalog_progress = None;
+                self.catalog_error = None;
+            }
+            Msg::CatalogFailed(e) => {
+                self.catalog_progress = None;
+                self.catalog_error = Some(e);
+            }
+            _ => {}
+        }
+    }
+
+    /// Cobre a busca: com catálogo em memória a filtragem é exata e local.
+    fn search_hits_now(&self) -> Vec<catalog::Entry> {
+        let Some(entries) = &self.catalog else { return Vec::new() };
+        catalog::search(entries, &self.query).into_iter().take(400).cloned().collect()
+    }
+
+    fn open_search_page(&mut self, ctx: &egui::Context) {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        self.search_page = true;
+        self.scroll = 0.0;
+        if self.catalog.is_some() {
+            self.search_hits = self.search_hits_now();
+            self.search = None;
+        } else {
+            self.run_search(ctx);
+        }
+    }
+
+    fn ensure_cover(&mut self, entry: &catalog::Entry) {
+        if entry.image.is_empty()
+            || self.covers.contains_key(&entry.id)
+            || self.cover_failed.contains(&entry.id)
+        {
+            return;
+        }
+        let pending = self.covers.values().filter(|v| v.is_none()).count();
+        if pending >= 4 {
+            return;
+        }
+        self.covers.insert(entry.id, None);
+        let tx = self.cover_tx.clone();
+        let id = entry.id;
+        let url = entry.image.clone();
+        std::thread::spawn(move || {
+            let file = vault::data_dir().join("covers").join(format!("{id}.jpg"));
+            let bytes = std::fs::read(&file).ok().or_else(|| {
+                let http = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(12))
+                    .user_agent("AniGUI/0.3")
+                    .build()
+                    .ok()?;
+                let bytes = http.get(&url).send().ok()?.bytes().ok()?.to_vec();
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::fs::write(&file, &bytes);
+                }
+                Some(bytes)
+            });
+            let _ = tx.send((id, bytes));
+        });
+    }
+
+    fn poll_covers(&mut self, ctx: &egui::Context) {
+        while let Ok((id, bytes)) = self.cover_rx.try_recv() {
+            match bytes.and_then(|b| decode_cover(ctx, &b, id)) {
+                Some(tex) => {
+                    self.covers.insert(id, Some(tex));
+                }
+                None => {
+                    self.covers.remove(&id);
+                    self.cover_failed.insert(id);
+                }
+            }
+        }
+        if self.covers.values().any(|v| v.is_none()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(240));
+        }
+    }
+
+    fn toggle_catalog(&mut self, ctx: &egui::Context) {
+        self.catalog_mode = !self.catalog_mode;
+        self.settings.catalog = self.catalog_mode;
+        self.search_page = false;
+        self.scroll = 0.0;
+        let _ = settings::save(&self.settings);
+        if self.catalog_mode {
+            self.load_catalog(ctx);
+        }
+    }
+
+    fn save_queue(&self) {
+        let items: Vec<QueueItem> = self
+            .jobs
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|j| !j.cancelled && j.error.is_none() && !(j.total > 0 && j.done >= j.total))
+                    .map(|j| QueueItem {
+                        name: j.name.clone(),
+                        remote: j.remote.clone(),
+                        dest: j.dest.display().to_string(),
+                        done: j.done,
+                        total: j.total,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let file = queue_file();
+        if items.is_empty() {
+            let _ = std::fs::remove_file(file);
+            return;
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string(&items) {
+            let _ = std::fs::write(file, text);
+        }
     }
 
     fn load_start(&mut self, ctx: &egui::Context) {
@@ -256,7 +533,8 @@ impl App {
                 Ok((session, client)) => match client.list("") {
                     Ok(listing) => {
                         let avatar = fetch_avatar(&session);
-                        Msg::Loaded { session, listing, path: String::new(), avatar }
+                        let discord_name = discord_name(&session);
+                        Msg::Loaded { session, listing, path: String::new(), avatar, discord_name }
                     }
                     Err(e) => Msg::Failed(e.to_string()),
                 },
@@ -280,7 +558,8 @@ impl App {
                 Ok((session, client)) => match client.list("") {
                     Ok(listing) => {
                         let avatar = fetch_avatar(&session);
-                        Msg::Loaded { session, listing, path: String::new(), avatar }
+                        let discord_name = discord_name(&session);
+                        Msg::Loaded { session, listing, path: String::new(), avatar, discord_name }
                     }
                     Err(e) => Msg::Failed(e.to_string()),
                 },
@@ -290,11 +569,39 @@ impl App {
     }
 
     fn open_player(&mut self, ctx: &egui::Context, remote: String, title: String) {
+        if self.external_play(None, Some(&remote), &title) {
+            return;
+        }
         let cookie = self
             .session
             .as_ref()
             .and_then(|s| auth::cookie_from_session(s).ok());
         self.open_player_url(ctx, remote_url(&remote), title, cookie);
+    }
+
+    /// Se a preferência for MPV/VLC externo, abre por lá e devolve `true`.
+    fn external_play(&mut self, local: Option<&str>, remote: Option<&str>, title: &str) -> bool {
+        let Some(kind) = external::Kind::parse(&self.settings.player) else { return false };
+        let cookie = self.session.as_ref().and_then(|s| auth::cookie_from_session(s).ok());
+        let configured = match kind {
+            external::Kind::Mpv => self.settings.mpv_path.clone(),
+            external::Kind::Vlc => self.settings.vlc_path.clone(),
+        };
+        let remote_pair = remote.and_then(|r| cookie.as_deref().map(|c| (r, c)));
+        match external::launch(kind, title, local, remote_pair, &configured) {
+            Ok(stream) => {
+                if let Some(stream) = stream {
+                    self.streams.push(stream);
+                }
+                self.player_hidden = true;
+                self.player_error = None;
+                true
+            }
+            Err(e) => {
+                self.player_error = Some(e);
+                true
+            }
+        }
     }
 
     fn open_player_url(&mut self, ctx: &egui::Context, url: String, title: String, cookie: Option<String>) {
@@ -317,7 +624,7 @@ impl App {
         self.modal = None;
     }
 
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self, ctx: &egui::Context) {
         let clamped = self.settings.clone().clamped();
         if let Err(e) = std::fs::create_dir_all(&clamped.download_dir) {
             self.settings_error = Some(format!("destino inválido: {e}"));
@@ -325,10 +632,16 @@ impl App {
         }
         match settings::save(&clamped) {
             Ok(()) => {
+                theme::set_mode(theme::Mode::parse(&clamped.theme));
+                ctx.set_visuals(theme::visuals());
+                self.catalog_mode = clamped.catalog;
                 self.settings = clamped;
                 self.settings_backup = None;
                 self.settings_error = None;
                 self.modal = None;
+                if self.catalog_mode {
+                    self.load_catalog(ctx);
+                }
             }
             Err(e) => self.settings_error = Some(e),
         }
@@ -344,7 +657,11 @@ impl App {
         self.history_idx = 0;
         self.selected.clear();
         self.search = None;
+        self.search_hits.clear();
+        self.search_page = false;
         self.query.clear();
+        self.profile_menu = false;
+        self.discord_name = None;
         self.phase = Phase::LoggedOut;
         self.modal = None;
     }
@@ -367,6 +684,8 @@ impl App {
         }
         self.phase = Phase::Loading;
         self.scroll = 0.0;
+        self.search_page = false;
+        self.catalog_mode = false;
         self.search = None;
         self.selected.clear();
         let target = path.clone();
@@ -377,6 +696,7 @@ impl App {
                     listing,
                     path: target,
                     avatar: None,
+                    discord_name: None,
                 },
                 Err(e) => Msg::Failed(e.to_string()),
             },
@@ -435,13 +755,18 @@ impl App {
         if self.demo {
             return;
         }
-        let Some(session) = self.session.clone() else {
-            return;
-        };
         let q = self.query.trim().to_owned();
         if q.is_empty() {
             return;
         }
+        if self.catalog.is_some() {
+            self.search_hits = self.search_hits_now();
+            self.search = None;
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         self.spawn(ctx, move || match session_client(session) {
             Ok((_, client)) => Msg::Searched(client.search(&q).map_err(|e| e.to_string())),
             Err(e) => Msg::Searched(Err(e)),
@@ -455,6 +780,7 @@ impl App {
                 listing,
                 path,
                 avatar,
+                discord_name,
             } => {
                 self.session = Some(session);
                 self.listing = Some(listing);
@@ -463,6 +789,9 @@ impl App {
                 self.rx = None;
                 self.scroll = 0.0;
                 self.selected.clear();
+                if let Some(name) = discord_name {
+                    self.discord_name = Some(name);
+                }
                 if let Some(bytes) = avatar {
                     if let Some(tex) = decode_avatar(ctx, &bytes) {
                         self.avatar = Some(tex);
@@ -492,10 +821,24 @@ impl App {
             }
             Msg::Searched(result) => {
                 match result {
-                    Ok(s) => self.search = Some(s),
+                    Ok(mut s) => {
+                        let q = self.query.clone();
+                        s.results.retain(|r| catalog::matches(&r.name, &q) || catalog::matches(&r.path, &q));
+                        self.search = Some(s);
+                    }
                     Err(_) => self.search = None,
                 }
                 self.rx = None;
+            }
+            Msg::CatalogProgress(done, total) => self.catalog_progress = Some((done, total)),
+            Msg::CatalogReady(entries) => {
+                self.catalog = Some(entries);
+                self.catalog_progress = None;
+                self.catalog_error = None;
+            }
+            Msg::CatalogFailed(e) => {
+                self.catalog_progress = None;
+                self.catalog_error = Some(e);
             }
         }
         ctx.request_repaint();
@@ -530,7 +873,7 @@ impl App {
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let painter = ui.painter().clone();
         let full = ui.max_rect();
-        painter.rect_filled(full, CornerRadius::ZERO, BACKGROUND);
+        painter.rect_filled(full, CornerRadius::ZERO, BACKGROUND());
 
         let has_overlay = self.show_connect_modal() || self.modal.is_some();
 
@@ -573,6 +916,18 @@ impl App {
             self.other_modal(ui, &painter, full, modal);
         }
         self.player_overlay(ui, &painter, full);
+
+        if let Some(err) = self.player_error.clone() {
+            let r = Rect::from_center_size(
+                pos2(full.center().x, full.bottom() - 30.0),
+                vec2((full.width() - 80.0).min(760.0), 40.0),
+            );
+            draw_panel(&painter, r, RADIUS_TABLE);
+            text(&painter, pos2(r.left() + 14.0, r.center().y - 9.0), &truncate(&err, 96), font(12.0, 400), DESTRUCTIVE());
+            if ui.interact(r, ui.scope_id().with("player-toast"), Sense::click()).clicked() {
+                self.player_error = None;
+            }
+        }
     }
 
     fn browser_panel(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
@@ -596,7 +951,7 @@ impl App {
             p.vline(
                 sidebar_rect.right(),
                 body_rect.top()..=body_rect.bottom(),
-                Stroke::new(1.0, BORDER_HALF),
+                Stroke::new(1.0, BORDER_HALF()),
             );
             Rect::from_min_max(pos2(sidebar_rect.right() + 1.0, body_rect.top()), body_rect.max)
         } else {
@@ -610,24 +965,113 @@ impl App {
         if let Some(anchor) = search_anchor {
             self.search_popover(ui, p, anchor);
         }
+        self.profile_menu_ui(ui, p);
+    }
+
+    /// Menu da conta (Configurações, Sobre, Sair), no estilo do legado.
+    fn profile_menu_ui(&mut self, ui: &mut egui::Ui, p: &egui::Painter) {
+        let Some(anchor) = self.profile_anchor else { return };
+        if !self.profile_menu {
+            return;
+        }
+        let items = [
+            (Icon::Settings, "Configurações", false),
+            (Icon::Info, "Sobre", false),
+            (Icon::ArrowLeft, "Logout", true),
+        ];
+        let w = 210.0;
+        let row_h = 42.0;
+        let sep = 1.0;
+        let h = 8.0 + row_h * 2.0 + sep + row_h + 8.0;
+        let x = (anchor.right() - w).max(12.0);
+        let panel = Rect::from_min_size(pos2(x, anchor.bottom() + 6.0), vec2(w, h));
+
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let clicked_any = ui.input(|i| i.pointer.any_click());
+        if clicked_any
+            && pointer
+                .map(|pos| !panel.contains(pos) && !anchor.contains(pos))
+                .unwrap_or(false)
+        {
+            self.profile_menu = false;
+            return;
+        }
+
+        p.rect_filled(panel.translate(vec2(0.0, 4.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+
+        let mut action = None;
+        for (i, (icon, label, danger)) in items.iter().enumerate() {
+            let y = panel.top() + 8.0
+                + match i {
+                    0 => 0.0,
+                    1 => row_h,
+                    _ => row_h * 2.0 + sep,
+                };
+            let row = Rect::from_min_size(pos2(panel.left() + 6.0, y), vec2(w - 12.0, row_h));
+            let resp = ui.interact(row, ui.scope_id().with(("profile-row", i)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
+            }
+            let color = if *danger {
+                if resp.hovered() { DESTRUCTIVE() } else { PRIMARY() }
+            } else if *label == "Sobre" && self.modal == Some(Modal::About) {
+                PRIMARY()
+            } else {
+                FOREGROUND()
+            };
+            icons::draw(
+                p,
+                Rect::from_center_size(pos2(row.left() + 20.0, row.center().y), vec2(16.0, 16.0)),
+                *icon,
+                color,
+                2.0,
+            );
+            text(p, pos2(row.left() + 40.0, row.center().y - 9.0), label, font(14.0, 500), color);
+            if resp.clicked() {
+                action = Some(i);
+            }
+            if i == 1 {
+                p.hline(
+                    panel.left() + 12.0..=panel.right() - 12.0,
+                    panel.top() + 8.0 + row_h * 2.0 + sep / 2.0,
+                    Stroke::new(1.0, BORDER_HALF()),
+                );
+            }
+        }
+
+        match action {
+            Some(0) => {
+                self.settings_backup = Some(self.settings.clone());
+                self.settings_error = None;
+                self.modal = Some(Modal::Settings);
+            }
+            Some(1) => self.modal = Some(Modal::About),
+            Some(2) => self.logout(),
+            _ => {}
+        }
+        if action.is_some() {
+            self.profile_menu = false;
+        }
     }
 
     fn browser_header(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) -> Option<Rect> {
-        p.hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(1.0, BORDER_HALF));
+        p.hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(1.0, BORDER_HALF()));
 
         let cy = rect.center().y;
         let mut x = rect.left() + 16.0;
 
-        // Marca Anitsu Cloud (32x32 + 18/600 dois tons).
+        // Marca AniGUI (32x32 + 18/600 dois tons).
         let logo = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
-        gradient_rect(p, logo, 10, PRIMARY, PRIMARY_70);
-        icons::draw(p, Rect::from_center_size(logo.center(), vec2(18.0, 18.0)), Icon::Cloud, WHITE, 2.0);
+        gradient_rect(p, logo, 10, PRIMARY(), PRIMARY_70());
+        icons::draw(p, Rect::from_center_size(logo.center(), vec2(18.0, 18.0)), Icon::Cloud, WHITE(), 2.0);
         x += 32.0 + 10.0;
-        x += text(p, pos2(x, cy - 10.0), "Anitsu", font(18.0, 600), WHITE);
-        x += text(p, pos2(x, cy - 10.0), " Cloud", font(18.0, 600), PRIMARY);
+        x += text(p, pos2(x, cy - 10.0), "Ani", font(18.0, 700), FOREGROUND());
+        x += text(p, pos2(x, cy - 10.0), "GUI", font(18.0, 700), PRIMARY());
         x += 14.0;
 
-        p.vline(x, (cy - 12.0)..=(cy + 12.0), Stroke::new(1.0, BORDER_HALF));
+        p.vline(x, (cy - 12.0)..=(cy + 12.0), Stroke::new(1.0, BORDER_HALF()));
         x += 12.0;
 
         // Controles de navegação (Voltar, Avançar, Subir, Atualizar).
@@ -636,25 +1080,25 @@ impl App {
         let can_up = !self.path.is_empty();
 
         let back_r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, back_r, ui.scope_id().with("nav-back"), Icon::ArrowLeft, FOREGROUND, can_back, "Voltar").clicked() {
+        if icon_button(ui, p, back_r, ui.scope_id().with("nav-back"), Icon::ArrowLeft, FOREGROUND(), can_back, "Voltar").clicked() {
             self.go_back(ui.ctx());
         }
         x += 36.0;
 
         let fwd_r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, fwd_r, ui.scope_id().with("nav-fwd"), Icon::ArrowRight, FOREGROUND, can_fwd, "Avançar").clicked() {
+        if icon_button(ui, p, fwd_r, ui.scope_id().with("nav-fwd"), Icon::ArrowRight, FOREGROUND(), can_fwd, "Avançar").clicked() {
             self.go_forward(ui.ctx());
         }
         x += 36.0;
 
         let up_r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, up_r, ui.scope_id().with("nav-up"), Icon::ArrowUp, FOREGROUND, can_up, "Subir um nível").clicked() {
+        if icon_button(ui, p, up_r, ui.scope_id().with("nav-up"), Icon::ArrowUp, FOREGROUND(), can_up, "Subir um nível").clicked() {
             self.go_up(ui.ctx());
         }
         x += 36.0;
 
         let ref_r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, ref_r, ui.scope_id().with("nav-refresh"), Icon::RefreshCw, FOREGROUND, !self.demo && self.session.is_some(), "Atualizar").clicked() {
+        if icon_button(ui, p, ref_r, ui.scope_id().with("nav-refresh"), Icon::RefreshCw, FOREGROUND(), !self.demo && self.session.is_some(), "Atualizar").clicked() {
             self.refresh(ui.ctx());
         }
         x += 44.0;
@@ -662,63 +1106,91 @@ impl App {
         // Controles da direita: utilitários, view toggle e busca compacta.
         let mut rx = rect.right() - 16.0;
 
-        let profile_name = self.session.as_ref().map(display_name);
+        let profile_name = self
+            .discord_name
+            .clone()
+            .or_else(|| self.session.as_ref().map(display_name));
         let avatar_tex = self.avatar.as_ref().map(|t| t.id());
         if let Some(name) = profile_name {
-            let short = truncate(&name, 12);
-            let nw = text_width_p(p, &short, font(12.0, 500)).min(96.0);
+            let short = truncate(&name, 14);
+            let nw = text_width_p(p, &short, font(12.0, 500)).min(110.0);
             let pill_w = 44.0 + nw;
             rx -= pill_w;
             let pill = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(pill_w, 32.0));
             let resp = ui
                 .interact(pill, ui.scope_id().with("profile"), Sense::click())
-                .on_hover_text("Sair da conta");
-            p.rect_filled(pill, CornerRadius::same(16), SURFACE_ELEVATED);
-            if resp.hovered() {
-                p.rect_stroke(pill, CornerRadius::same(16), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                .on_hover_text("Conta: configurações, sobre e sair");
+            p.rect_filled(pill, CornerRadius::same(16), SURFACE_ELEVATED());
+            if resp.hovered() || self.profile_menu {
+                p.rect_stroke(pill, CornerRadius::same(16), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
             }
             draw_focus_ring(p, pill, 16, resp.has_focus());
             let av = Rect::from_center_size(pos2(pill.left() + 16.0, cy), vec2(24.0, 24.0));
             if let Some(id) = avatar_tex {
-                p.image(id, av, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE);
+                p.image(id, av, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
             } else {
-                p.circle_filled(av.center(), 12.0, SECONDARY_HALF);
+                p.circle_filled(av.center(), 12.0, SECONDARY_HALF());
                 let initial = short.chars().next().unwrap_or('?').to_uppercase().to_string();
                 let iw = text_width_p(p, &initial, font(12.0, 600));
-                text(p, pos2(av.center().x - iw / 2.0, av.center().y - 8.0), &initial, font(12.0, 600), WHITE);
+                text(p, pos2(av.center().x - iw / 2.0, av.center().y - 8.0), &initial, font(12.0, 600), FOREGROUND());
             }
-            text(p, pos2(pill.left() + 32.0, cy - 8.0), &short, font(12.0, 500), FOREGROUND);
+            text(p, pos2(pill.left() + 32.0, cy - 8.0), &short, font(12.0, 500), FOREGROUND());
             if resp.clicked() {
-                self.logout();
+                self.profile_menu = !self.profile_menu;
             }
+            self.profile_anchor = Some(pill);
             rx -= 4.0;
+        } else {
+            self.profile_anchor = None;
+            self.profile_menu = false;
         }
 
         rx -= 32.0;
         let help_r = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, help_r, ui.scope_id().with("btn-first-run"), Icon::Question, MUTED, true, "Primeiros passos").clicked() {
+        if icon_button(ui, p, help_r, ui.scope_id().with("btn-first-run"), Icon::Question, MUTED(), true, "Primeiros passos").clicked() {
             self.modal = Some(Modal::FirstRun);
         }
         rx -= 36.0;
 
         let about_r = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, about_r, ui.scope_id().with("btn-about"), Icon::Info, MUTED, true, "Sobre o AniGUI").clicked() {
+        if icon_button(ui, p, about_r, ui.scope_id().with("btn-about"), Icon::Info, MUTED(), true, "Sobre o AniGUI").clicked() {
             self.modal = Some(Modal::About);
         }
         rx -= 36.0;
 
         let set_r = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, set_r, ui.scope_id().with("btn-settings"), Icon::Settings, MUTED, true, "Configurações").clicked() {
+        if icon_button(ui, p, set_r, ui.scope_id().with("btn-settings"), Icon::Settings, MUTED(), true, "Configurações").clicked() {
             self.settings_backup = Some(self.settings.clone());
             self.settings_error = None;
             self.modal = Some(Modal::Settings);
         }
         rx -= 12.0;
 
+        // Catálogo: troca a navegação por pastas pela visão de catálogo.
+        rx -= 96.0;
+        let cat_btn = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(92.0, 32.0));
+        let cat_resp = ui
+            .interact(cat_btn, ui.scope_id().with("btn-catalog"), Sense::click())
+            .on_hover_text("Modo catálogo");
+        if self.catalog_mode {
+            p.rect_filled(cat_btn, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
+            p.rect_stroke(cat_btn, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY_THIRTY()), StrokeKind::Inside);
+        } else if cat_resp.hovered() {
+            p.rect_filled(cat_btn, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+        }
+        draw_focus_ring(p, cat_btn, RADIUS_CONTROL, cat_resp.has_focus());
+        let clabel = "Catálogo";
+        let cw = text_width_p(p, clabel, font(12.0, 600));
+        text(p, pos2(cat_btn.center().x - cw / 2.0, cy - 8.0), clabel, font(12.0, 600), if self.catalog_mode { PRIMARY() } else { FOREGROUND() });
+        if cat_resp.clicked() {
+            self.toggle_catalog(ui.ctx());
+        }
+        rx -= 12.0;
+
         // Toggle grade / lista (32x32 dentro de container 76x40).
         rx -= 76.0;
         let toggle_box = Rect::from_min_size(pos2(rx, cy - 20.0), vec2(76.0, 40.0));
-        p.rect_filled(toggle_box, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED);
+        p.rect_filled(toggle_box, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
         let grid_btn = Rect::from_min_size(toggle_box.min + vec2(4.0, 4.0), vec2(32.0, 32.0));
         let list_btn = grid_btn.translate(vec2(36.0, 0.0));
         let grid_resp = ui
@@ -738,16 +1210,16 @@ impl App {
             (list_btn, self.view == View::List, Icon::List, &list_resp),
         ] {
             if active {
-                p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), PRIMARY);
+                p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), PRIMARY());
             } else if resp.hovered() {
-                p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
+                p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
             }
             draw_focus_ring(p, btn_rect, RADIUS_CONTROL, resp.has_focus());
             icons::draw(
                 p,
                 Rect::from_center_size(btn_rect.center(), vec2(16.0, 16.0)),
                 icon,
-                if active { WHITE } else { FOREGROUND },
+                if active { WHITE() } else { FOREGROUND() },
                 2.0,
             );
         }
@@ -757,13 +1229,13 @@ impl App {
         let search_w = (rx - x - 140.0).clamp(150.0, 250.0);
         rx -= search_w;
         let search_rect = Rect::from_min_size(pos2(rx, cy - 18.0), vec2(search_w, 36.0));
-        p.rect_filled(search_rect, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
-        p.rect_stroke(search_rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+        p.rect_filled(search_rect, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+        p.rect_stroke(search_rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
         icons::draw(
             p,
             Rect::from_min_size(pos2(search_rect.left() + 10.0, search_rect.center().y - 8.0), vec2(16.0, 16.0)),
             Icon::Search,
-            MUTED,
+            MUTED(),
             2.0,
         );
         let clear_space = if self.query.is_empty() { 8.0 } else { 32.0 };
@@ -777,10 +1249,13 @@ impl App {
                 .hint_text("Buscar pastas…")
                 .frame(egui::Frame::NONE)
                 .font(font(14.0, 400))
-                .text_color(FOREGROUND),
+                .text_color(FOREGROUND()),
         );
         if edit_resp.has_focus() {
-            p.rect_stroke(search_rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY), StrokeKind::Inside);
+            p.rect_stroke(search_rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY()), StrokeKind::Inside);
+        }
+        if edit_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.open_search_page(ui.ctx());
         }
         if edit_resp.changed() {
             let now = ui.input(|i| i.time);
@@ -797,13 +1272,15 @@ impl App {
                 p,
                 Rect::from_center_size(clear_r.center(), vec2(14.0, 14.0)),
                 Icon::X,
-                if clr.hovered() { FOREGROUND } else { MUTED },
+                if clr.hovered() { FOREGROUND() } else { MUTED() },
                 2.0,
             );
             if clr.clicked() {
                 self.query.clear();
                 self.last_query.clear();
                 self.search = None;
+                self.search_hits.clear();
+                self.search_page = false;
             }
         }
 
@@ -820,11 +1297,11 @@ impl App {
             let root_hit = Rect::from_min_size(pos2(x, cy - 16.0), vec2(root_w + 12.0, 32.0));
             let root_resp = ui.interact(root_hit, ui.scope_id().with("crumb-root"), Sense::click());
             let root_color = if self.path.is_empty() {
-                FOREGROUND
+                FOREGROUND()
             } else if root_resp.hovered() {
-                PRIMARY
+                PRIMARY()
             } else {
-                MUTED
+                MUTED()
             };
             text(cp, pos2(x + 6.0, cy - 9.0), root_label, font(14.0, 500), root_color);
             draw_focus_ring(cp, root_hit, RADIUS_CONTROL, root_resp.has_focus());
@@ -842,18 +1319,18 @@ impl App {
                 if cx + 20.0 > crumb_max_x {
                     break;
                 }
-                let sep_w = text(cp, pos2(cx, cy - 9.0), "/", font(14.0, 400), BORDER);
+                let sep_w = text(cp, pos2(cx, cy - 9.0), "/", font(14.0, 400), BORDER());
                 cx += sep_w + 6.0;
                 let tw = text_width_p(cp, seg, font(14.0, 500));
                 let hit = Rect::from_min_size(pos2(cx, cy - 16.0), vec2(tw + 8.0, 32.0));
                 let resp = ui.interact(hit, ui.scope_id().with(("hdr-crumb", acc.clone())), Sense::click());
                 let is_last = acc == self.path;
                 let col = if is_last {
-                    FOREGROUND
+                    FOREGROUND()
                 } else if resp.hovered() {
-                    PRIMARY
+                    PRIMARY()
                 } else {
-                    MUTED
+                    MUTED()
                 };
                 text(cp, pos2(cx + 4.0, cy - 9.0), seg, font(14.0, 500), col);
                 draw_focus_ring(cp, hit, RADIUS_CONTROL, resp.has_focus());
@@ -871,43 +1348,59 @@ impl App {
     }
 
     fn search_popover(&mut self, ui: &mut egui::Ui, p: &egui::Painter, anchor: Rect) {
-        let Some(results) = &self.search else { return };
-        if self.query.trim().is_empty() {
+        if self.query.trim().is_empty() || self.search_page {
             return;
         }
+        // Com catálogo local a sugestão é exata; sem catálogo, usa a sugestão do servidor.
+        let rows: Vec<(String, String, String)> = if !self.search_hits.is_empty() {
+            self.search_hits
+                .iter()
+                .take(6)
+                .map(|e| (e.title.clone(), e.folder(), "anime".to_owned()))
+                .collect()
+        } else if let Some(results) = &self.search {
+            results
+                .results
+                .iter()
+                .take(6)
+                .map(|r| (r.name.clone(), r.path.clone(), r.kind.clone()))
+                .collect()
+        } else {
+            return;
+        };
+
         let pw = anchor.width().max(320.0);
         let px = (anchor.right() - pw).max(16.0);
         let py = anchor.bottom() + 6.0;
 
-        if results.results.is_empty() {
+        if rows.is_empty() {
             let panel = Rect::from_min_size(pos2(px, py), vec2(pw, 48.0));
-            p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE);
-            p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER), StrokeKind::Inside);
-            text(p, pos2(panel.left() + 14.0, panel.center().y - 9.0), "Nenhum resultado encontrado.", font(13.0, 400), MUTED);
+            p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+            p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+            text(p, pos2(panel.left() + 14.0, panel.center().y - 9.0), "Nenhum resultado. Enter abre a busca completa.", font(13.0, 400), MUTED());
             return;
         }
 
-        let rows = results.results.len().min(6);
-        let panel = Rect::from_min_size(pos2(px, py), vec2(pw, 16.0 + rows as f32 * 44.0));
-        p.rect_filled(panel.translate(vec2(0.0, 4.0)), CornerRadius::same(RADIUS_TABLE), SHADOW);
-        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE);
-        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let panel = Rect::from_min_size(pos2(px, py), vec2(pw, 16.0 + rows.len() as f32 * 44.0));
+        p.rect_filled(panel.translate(vec2(0.0, 4.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
         let mut navigate = None;
-        for (i, item) in results.results.iter().take(rows).enumerate() {
+        for (i, (name, path, kind)) in rows.iter().enumerate() {
             let row = Rect::from_min_size(
                 pos2(panel.left() + 8.0, panel.top() + 8.0 + i as f32 * 44.0),
                 vec2(panel.width() - 16.0, 40.0),
             );
             let resp = ui.interact(row, ui.scope_id().with(("sr", i)), Sense::click());
             if resp.hovered() {
-                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF);
+                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
             }
-            text(p, pos2(row.left() + 10.0, row.top() + 4.0), &truncate(&item.name, 34), font(13.0, 500), FOREGROUND);
-            text(p, pos2(row.left() + 10.0, row.top() + 21.0), &truncate(&item.path, 38), font(11.0, 400), MUTED);
-            let kw = text_width_p(p, &item.kind, font(11.0, 500));
-            text(p, pos2(row.right() - kw - 10.0, row.top() + 12.0), &item.kind, font(11.0, 500), MUTED);
+            text(p, pos2(row.left() + 10.0, row.top() + 4.0), &truncate(name, 34), font(13.0, 500), FOREGROUND());
+            text(p, pos2(row.left() + 10.0, row.top() + 21.0), &truncate(path, 38), font(11.0, 400), MUTED());
+            let kw = text_width_p(p, kind, font(11.0, 500));
+            text(p, pos2(row.right() - kw - 10.0, row.top() + 12.0), kind, font(11.0, 500), MUTED());
             if resp.clicked() {
-                navigate = Some(item.path.clone());
+                navigate = Some(path.clone());
             }
         }
         if let Some(target) = navigate {
@@ -961,7 +1454,7 @@ impl App {
 
         let tree_clip = p.with_clip_rect(p.clip_rect().intersect(tree_rect));
         let tp = &tree_clip;
-        text(tp, pos2(tree_rect.left() + 14.0, tree_rect.top() + 12.0 - self.sidebar_scroll), "DIRETÓRIOS", font(11.0, 600), MUTED);
+        text(tp, pos2(tree_rect.left() + 14.0, tree_rect.top() + 12.0 - self.sidebar_scroll), "DIRETÓRIOS", font(11.0, 600), MUTED());
 
         let mut nav_target = None;
         let mut fav_toggle = None;
@@ -980,16 +1473,16 @@ impl App {
             let hovered = resp.hovered();
 
             if *active {
-                p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN);
-                p.rect_stroke(row, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY_THIRTY), StrokeKind::Inside);
+                p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
+                p.rect_stroke(row, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY_THIRTY()), StrokeKind::Inside);
             } else if hovered {
-                p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
+                p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
             }
             draw_focus_ring(tp, row, RADIUS_CONTROL, resp.has_focus());
 
             let icon = if node_path.is_empty() { Icon::Home } else { Icon::Folder };
-            let icon_color = if *active { PRIMARY } else if hovered { FOREGROUND } else { MUTED };
-            let text_color = if *active { WHITE } else { FOREGROUND };
+            let icon_color = if *active { PRIMARY() } else if hovered { FOREGROUND() } else { MUTED() };
+            let text_color = FOREGROUND();
 
             icons::draw(
                 tp,
@@ -1017,7 +1510,7 @@ impl App {
                         tp,
                         Rect::from_center_size(star_rect.center(), vec2(14.0, 14.0)),
                         Icon::Star,
-                        if is_fav { WARNING } else if star_resp.hovered() { FOREGROUND } else { MUTED },
+                        if is_fav { WARNING() } else if star_resp.hovered() { FOREGROUND() } else { MUTED() },
                         2.0,
                     );
                 }
@@ -1032,25 +1525,25 @@ impl App {
         }
 
         // Seção colapsável de Favoritos.
-        p.hline(fav_rect.left()..=fav_rect.right(), fav_rect.top(), Stroke::new(1.0, BORDER_HALF));
+        p.hline(fav_rect.left()..=fav_rect.right(), fav_rect.top(), Stroke::new(1.0, BORDER_HALF()));
         let fav_hdr = Rect::from_min_size(fav_rect.min, vec2(fav_rect.width(), fav_header_h));
         let hdr_resp = ui.interact(fav_hdr, ui.scope_id().with("fav-toggle"), Sense::click());
         if hdr_resp.hovered() {
-            p.rect_filled(fav_hdr, CornerRadius::ZERO, SECONDARY_HALF);
+            p.rect_filled(fav_hdr, CornerRadius::ZERO, SECONDARY_HALF());
         }
         icons::draw(
             p,
             Rect::from_min_size(pos2(fav_hdr.left() + 14.0, fav_hdr.center().y - 7.0), vec2(14.0, 14.0)),
             Icon::Star,
-            WARNING,
+            WARNING(),
             2.0,
         );
-        text(p, pos2(fav_hdr.left() + 34.0, fav_hdr.center().y - 8.0), "Favoritos", font(13.0, 600), FOREGROUND);
+        text(p, pos2(fav_hdr.left() + 34.0, fav_hdr.center().y - 8.0), "Favoritos", font(13.0, 600), FOREGROUND());
         icons::draw(
             p,
             Rect::from_min_size(pos2(fav_hdr.right() - 26.0, fav_hdr.center().y - 7.0), vec2(14.0, 14.0)),
             if self.favorites_open { Icon::ChevronDown } else { Icon::ChevronRight },
-            MUTED,
+            MUTED(),
             2.0,
         );
         if hdr_resp.clicked() {
@@ -1064,7 +1557,7 @@ impl App {
                     pos2(fav_rect.left() + 14.0, fav_hdr.bottom() + 10.0),
                     "Nenhum favorito ainda",
                     font(12.0, 400),
-                    MUTED,
+                    MUTED(),
                 );
             } else {
                 for (i, fav) in self.favorites.iter().take(5).enumerate() {
@@ -1077,15 +1570,15 @@ impl App {
                     let resp = ui.interact(hit, ui.scope_id().with(("fav-item", i)), Sense::click());
                     let active = fav == &self.path;
                     if active {
-                        p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN);
+                        p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
                     } else if resp.hovered() {
-                        p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
+                        p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
                     }
                     icons::draw(
                         p,
                         Rect::from_min_size(pos2(row.left() + 8.0, row.center().y - 7.0), vec2(14.0, 14.0)),
                         Icon::Folder,
-                        if active { PRIMARY } else { MUTED },
+                        if active { PRIMARY() } else { MUTED() },
                         2.0,
                     );
                     let display = fav.rsplit('/').next().unwrap_or(fav);
@@ -1094,7 +1587,7 @@ impl App {
                         pos2(row.left() + 28.0, row.center().y - 8.0),
                         &truncate(display, 20),
                         font(13.0, 500),
-                        if active { WHITE } else { FOREGROUND },
+                        if active { FOREGROUND() } else { FOREGROUND() },
                     );
                     let rm_resp = ui
                         .interact(rm_rect, ui.scope_id().with(("fav-rm", i)), Sense::click())
@@ -1104,7 +1597,7 @@ impl App {
                             p,
                             Rect::from_center_size(rm_rect.center(), vec2(12.0, 12.0)),
                             Icon::X,
-                            if rm_resp.hovered() { DESTRUCTIVE } else { MUTED },
+                            if rm_resp.hovered() { DESTRUCTIVE() } else { MUTED() },
                             2.0,
                         );
                     }
@@ -1148,13 +1641,22 @@ impl App {
             _ => {}
         }
 
+        if self.search_page {
+            self.search_results(ui, p, inner);
+            return;
+        }
+        if self.catalog_mode {
+            self.catalog_content(ui, p, inner);
+            return;
+        }
+
         if let Some(listing) = self.listing.take() {
             if listing.files.is_empty() {
                 icons::draw(
                     p,
                     Rect::from_center_size(pos2(inner.center().x, inner.center().y - 24.0), vec2(32.0, 32.0)),
                     Icon::Folder,
-                    MUTED,
+                    MUTED(),
                     2.0,
                 );
                 centered(p, inner.center().x, inner.center().y + 4.0, "Esta pasta está vazia");
@@ -1165,6 +1667,209 @@ impl App {
                 }
             }
             self.listing = Some(listing);
+        }
+    }
+
+    fn catalog_content(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
+        if let Some((done, total)) = self.catalog_progress {
+            centered(p, rect.center().x, rect.center().y - 10.0, &format!("Carregando catálogo… {done}/{total}"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        if let Some(err) = &self.catalog_error {
+            let msg = format!("Catálogo indisponível: {}", truncate(err, 60));
+            centered(p, rect.center().x, rect.center().y - 30.0, &msg);
+            let btn = Rect::from_center_size(pos2(rect.center().x, rect.center().y + 16.0), vec2(150.0, 36.0));
+            if secondary_button(ui, p, btn, ui.scope_id().with("catalog-retry"), "Tentar de novo", true, "Recarregar catálogo").clicked() {
+                self.catalog_error = None;
+                self.load_catalog(ui.ctx());
+            }
+            return;
+        }
+        let Some(entries) = self.catalog.clone() else {
+            centered(p, rect.center().x, rect.center().y - 10.0, "Catálogo indisponível");
+            return;
+        };
+
+        let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 34.0));
+        let clipped = p.with_clip_rect(p.clip_rect().intersect(bar));
+        let bp = &clipped;
+        let mut bx = bar.left();
+        let mut pick: Option<Option<char>> = None;
+        let mut buttons: Vec<(&str, Option<char>)> = vec![("Todos", None)];
+        const LETTER_LABELS: [&str; 26] = [
+            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
+            "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+        ];
+        for (i, label) in LETTER_LABELS.iter().enumerate() {
+            buttons.push((label, Some((b'A' + i as u8) as char)));
+        }
+        for (label, value) in buttons {
+            let w = if value.is_none() { 46.0 } else { 20.0 };
+            let r = Rect::from_min_size(pos2(bx, bar.top() + 2.0), vec2(w, 28.0));
+            if r.right() > bar.right() {
+                break;
+            }
+            let resp = ui.interact(r, ui.scope_id().with(("letter", label)), Sense::click());
+            let active = self.catalog_letter == value;
+            if active {
+                p.rect_filled(r, CornerRadius::same(6), PRIMARY());
+            } else if resp.hovered() {
+                p.rect_filled(r, CornerRadius::same(6), SECONDARY_HALF());
+            }
+            let tw = text_width_p(bp, label, font(11.0, if active { 600 } else { 500 }));
+            text(bp, pos2(r.center().x - tw / 2.0, r.center().y - 8.0), label, font(11.0, if active { 600 } else { 500 }), if active { WHITE() } else { FOREGROUND() });
+            if resp.clicked() {
+                pick = Some(value);
+            }
+            bx += w + 3.0;
+        }
+        if let Some(value) = pick {
+            self.catalog_letter = value;
+            self.scroll = 0.0;
+        }
+
+        let filtered: Vec<catalog::Entry> = entries
+            .into_iter()
+            .filter(|e| match self.catalog_letter {
+                None => true,
+                Some(letter) => e
+                    .name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase() == letter)
+                    .unwrap_or(false),
+            })
+            .collect();
+
+        let grid = Rect::from_min_max(pos2(rect.left(), bar.bottom() + 10.0), rect.max);
+        self.catalog_grid(ui, p, grid, &filtered);
+    }
+
+    fn search_results(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
+        let q = self.query.trim().to_owned();
+        let hits: Vec<catalog::Entry> = if !self.search_hits.is_empty() {
+            self.search_hits.clone()
+        } else if let Some(server) = &self.search {
+            server
+                .results
+                .iter()
+                .map(|r| {
+                    let (path, name) = match r.path.rsplit_once('/') {
+                        Some((parent, name)) => (parent.to_owned(), name.to_owned()),
+                        None => (String::new(), r.path.clone()),
+                    };
+                    catalog::Entry { name, path, title: r.name.clone(), ..catalog::Entry::default() }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let label = format!("Mostrando {} resultados filtrados para \"{q}\"", hits.len());
+        text(p, pos2(rect.left(), rect.top() + 4.0), &label, font(13.0, 500), MUTED());
+        let back = Rect::from_min_size(pos2(rect.right() - 132.0, rect.top()), vec2(132.0, 30.0));
+        if secondary_button(ui, p, back, ui.scope_id().with("search-back"), "Voltar às pastas", true, "Limpar busca").clicked() {
+            self.search_page = false;
+            return;
+        }
+        let grid = Rect::from_min_max(pos2(rect.left(), rect.top() + 42.0), rect.max);
+        self.catalog_grid(ui, p, grid, &hits);
+    }
+
+    fn catalog_grid(&mut self, ui: &mut egui::Ui, p: &egui::Painter, clip: Rect, entries: &[catalog::Entry]) {
+        if entries.is_empty() {
+            centered(p, clip.center().x, clip.center().y - 10.0, "Nenhum resultado encontrado");
+            return;
+        }
+        let cols = (((clip.width() + 16.0) / 200.0).floor() as usize).max(1);
+        let gap = 16.0;
+        let card_w = (clip.width() - gap * (cols as f32 - 1.0)) / cols as f32;
+        let cover_h = card_w * 1.5;
+        let card_h = cover_h + 62.0;
+        let rows = (entries.len() + cols - 1) / cols;
+        let total_h = rows as f32 * (card_h + gap);
+
+        if ui.rect_contains_pointer(clip) {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            let max_scroll = (total_h - clip.height()).max(0.0);
+            self.scroll = (self.scroll - dy).clamp(0.0, max_scroll);
+        }
+
+        let clipped = p.with_clip_rect(p.clip_rect().intersect(clip));
+        let cp = &clipped;
+        let mut navigate = None;
+        for (i, entry) in entries.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let x = clip.left() + col as f32 * (card_w + gap);
+            let card = Rect::from_min_size(
+                pos2(x, clip.top() + row as f32 * (card_h + gap) - self.scroll),
+                vec2(card_w, card_h),
+            );
+            if !clip.intersects(card) {
+                continue;
+            }
+            self.ensure_cover(entry);
+            let resp = ui.interact(card, ui.scope_id().with(("catalog-card", entry.id, i)), Sense::click());
+            let hovered = resp.hovered();
+            cp.rect_filled(card, CornerRadius::same(RADIUS_CARD), if hovered { SECONDARY_HALF() } else { SURFACE() });
+            cp.rect_stroke(
+                card,
+                CornerRadius::same(RADIUS_CARD),
+                Stroke::new(1.0, if hovered { PRIMARY_THIRTY() } else { BORDER_HALF() }),
+                StrokeKind::Inside,
+            );
+            let cover = Rect::from_min_size(card.min, vec2(card_w, cover_h));
+            match self.covers.get(&entry.id).and_then(|c| c.as_ref()) {
+                Some(tex) => {
+                    cp.image(tex.id(), cover, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
+                }
+                None => {
+                    cp.rect_filled(cover, CornerRadius { nw: RADIUS_CARD, ne: RADIUS_CARD, sw: 0, se: 0 }, SURFACE_ELEVATED());
+                    icons::draw(
+                        cp,
+                        Rect::from_center_size(cover.center(), vec2(28.0, 28.0)),
+                        Icon::Folder,
+                        MUTED(),
+                        2.0,
+                    );
+                }
+            }
+            let inner_w = card_w - 16.0;
+            let max_chars = (inner_w / 7.6).max(8.0) as usize;
+            text(cp, pos2(card.left() + 8.0, card.top() + cover_h + 6.0), &truncate(&entry.title, max_chars), font(13.0, 600), FOREGROUND());
+            let mut meta = Vec::new();
+            if let Some(year) = entry.year {
+                meta.push(year.to_string());
+            }
+            if let Some(eps) = entry.episodes {
+                meta.push(format!("{eps} eps"));
+            }
+            let meta = meta.join(" • ");
+            text(cp, pos2(card.left() + 8.0, card.top() + cover_h + 26.0), &truncate(&meta, max_chars + 4), font(11.0, 400), MUTED());
+            if let Some(score) = entry.score {
+                let score = format!("{score:.2}");
+                let sw = text_width_p(cp, &score, font(11.0, 500));
+                let sx = card.right() - 8.0 - sw;
+                icons::draw(
+                    cp,
+                    Rect::from_min_size(pos2(sx - 13.0, card.top() + cover_h + 28.0), vec2(10.0, 10.0)),
+                    Icon::Star,
+                    WARNING(),
+                    1.6,
+                );
+                text(cp, pos2(sx, card.top() + cover_h + 26.0), &score, font(11.0, 500), MUTED());
+            }
+            if resp.clicked() {
+                navigate = Some(entry.folder());
+            }
+        }
+        if let Some(target) = navigate {
+            self.catalog_mode = false;
+            self.settings.catalog = false;
+            let _ = settings::save(&self.settings);
+            self.go(ui.ctx(), target);
         }
     }
 
@@ -1238,11 +1943,11 @@ impl App {
                 }
             }
 
-            p.rect_filled(card.translate(vec2(0.0, 1.0)), CornerRadius::same(RADIUS_CARD), SHADOW);
+            p.rect_filled(card.translate(vec2(0.0, 1.0)), CornerRadius::same(RADIUS_CARD), SHADOW());
             p.rect_filled(
                 card,
                 CornerRadius::same(RADIUS_CARD),
-                if hovered || is_selected { SECONDARY_HALF } else { SURFACE },
+                if hovered || is_selected { SECONDARY_HALF() } else { SURFACE() },
             );
             p.rect_stroke(
                 card,
@@ -1250,11 +1955,11 @@ impl App {
                 Stroke::new(
                     1.0,
                     if is_selected {
-                        PRIMARY
+                        PRIMARY()
                     } else if hovered {
-                        PRIMARY_THIRTY
+                        PRIMARY_THIRTY()
                     } else {
-                        BORDER_HALF
+                        BORDER_HALF()
                     },
                 ),
                 StrokeKind::Inside,
@@ -1263,15 +1968,15 @@ impl App {
 
             let tile = Rect::from_min_size(card.min + vec2(16.0, 16.0), vec2(48.0, 48.0));
             if entry.is_directory {
-                gradient_rect(p, tile, RADIUS_TILE, PRIMARY, PRIMARY_70);
+                gradient_rect(p, tile, RADIUS_TILE, PRIMARY(), PRIMARY_70());
             } else {
-                p.rect_filled(tile, CornerRadius::same(RADIUS_TILE), SURFACE_ELEVATED);
+                p.rect_filled(tile, CornerRadius::same(RADIUS_TILE), SURFACE_ELEVATED());
             }
             icons::draw(
                 p,
                 Rect::from_center_size(tile.center(), vec2(22.0, 22.0)),
                 if entry.is_directory { Icon::Folder } else { Icon::File },
-                if entry.is_directory { WHITE } else { MUTED },
+                if entry.is_directory { WHITE() } else { MUTED() },
                 2.0,
             );
 
@@ -1286,14 +1991,14 @@ impl App {
                 pos2(card.left() + 81.0, card.top() + 19.0),
                 &truncate(&entry.name, max_title_chars),
                 font(16.0, 600),
-                if hovered { PRIMARY } else { FOREGROUND },
+                if hovered { PRIMARY() } else { FOREGROUND() },
             );
             let meta = if entry.is_directory {
                 format!("Folder • {}", format_date(&entry.modified))
             } else {
                 format!("{} • {}", format_size(entry.size), format_date(&entry.modified))
             };
-            text(p, pos2(card.left() + 81.0, card.top() + 43.0), &meta, font(12.0, 400), MUTED);
+            text(p, pos2(card.left() + 81.0, card.top() + 43.0), &meta, font(12.0, 400), MUTED());
         }
 
         if let Some(path) = navigate {
@@ -1318,7 +2023,7 @@ impl App {
         let clipped = p.with_clip_rect(p.clip_rect().intersect(clip));
         let p = &clipped;
 
-        p.rect_stroke(outer, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+        p.rect_stroke(outer, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
 
         let inner_left = outer.left() + 1.0;
         let inner_right = outer.right() - 1.0;
@@ -1347,10 +2052,10 @@ impl App {
         let headers = [("Nome", name_w), ("Tamanho", size_w), ("Modificado", date_w), ("Ações", action_w)];
         let mut hx = inner_left + check_w;
         for (label, cw) in headers {
-            text(p, pos2(hx + 8.0, head.center().y - 9.0), label, font(14.0, 500), MUTED);
+            text(p, pos2(hx + 8.0, head.center().y - 9.0), label, font(14.0, 500), MUTED());
             hx += cw;
         }
-        p.hline(inner_left..=inner_right, head.bottom(), Stroke::new(1.0, BORDER_THIRD));
+        p.hline(inner_left..=inner_right, head.bottom(), Stroke::new(1.0, BORDER_THIRD()));
 
         let mut navigate = None;
         let mut download = None;
@@ -1371,10 +2076,10 @@ impl App {
             let resp = ui.interact(row_hit, ui.scope_id().with(("row", i)), Sense::click());
             let hovered = ui.rect_contains_pointer(row);
             if hovered || is_selected {
-                p.rect_filled(row, CornerRadius::same(0), SECONDARY_HALF);
+                p.rect_filled(row, CornerRadius::same(0), SECONDARY_HALF());
             }
             if i > 0 {
-                p.hline(inner_left..=inner_right, y, Stroke::new(1.0, BORDER_THIRD));
+                p.hline(inner_left..=inner_right, y, Stroke::new(1.0, BORDER_THIRD()));
             }
             draw_focus_ring(p, row, 0, resp.has_focus());
 
@@ -1391,7 +2096,7 @@ impl App {
                 p,
                 Rect::from_min_size(pos2(row.left() + check_w + 8.0, row.center().y - 10.0), vec2(20.0, 20.0)),
                 if entry.is_directory { Icon::Folder } else { Icon::File },
-                if entry.is_directory { PRIMARY } else { MUTED },
+                if entry.is_directory { PRIMARY() } else { MUTED() },
                 2.0,
             );
             let max_name_chars = ((name_w - 44.0) / 8.5).max(10.0) as usize;
@@ -1400,21 +2105,21 @@ impl App {
                 pos2(row.left() + check_w + 38.0, row.center().y - 11.0),
                 &truncate(&entry.name, max_name_chars),
                 font(16.0, 500),
-                FOREGROUND,
+                FOREGROUND(),
             );
             let size = if entry.is_directory { "—".to_owned() } else { format_size(entry.size) };
-            text(p, pos2(row.left() + check_w + name_w + 8.0, row.center().y - 9.0), &size, font(14.0, 400), MUTED);
+            text(p, pos2(row.left() + check_w + name_w + 8.0, row.center().y - 9.0), &size, font(14.0, 400), MUTED());
             text(
                 p,
                 pos2(row.left() + check_w + name_w + size_w + 8.0, row.center().y - 9.0),
                 &format_date(&entry.modified),
                 font(14.0, 400),
-                MUTED,
+                MUTED(),
             );
 
             let act_icon = if entry.is_directory { Icon::ChevronRight } else { Icon::Download };
             let act_tip = if entry.is_directory { "Abrir pasta" } else { "Baixar arquivo" };
-            let act_resp = icon_button(ui, p, act_btn, ui.scope_id().with(("tbl-act", i)), act_icon, MUTED, true, act_tip);
+            let act_resp = icon_button(ui, p, act_btn, ui.scope_id().with(("tbl-act", i)), act_icon, MUTED(), true, act_tip);
 
             if resp.double_clicked() && !entry.is_directory {
                 play = Some((join_path(&self.path, &entry.name), entry.name.clone()));
@@ -1439,8 +2144,8 @@ impl App {
     }
 
     fn explorer_footer(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
-        p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: RADIUS_CARD, se: RADIUS_CARD }, SECONDARY_HALF);
-        p.hline(rect.left()..=rect.right(), rect.top(), Stroke::new(1.0, BORDER_HALF));
+        p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: RADIUS_CARD, se: RADIUS_CARD }, SECONDARY_HALF());
+        p.hline(rect.left()..=rect.right(), rect.top(), Stroke::new(1.0, BORDER_HALF()));
 
         let (folders, files, bytes) = self.counts();
         let cy = rect.center().y;
@@ -1449,7 +2154,7 @@ impl App {
         x += draw_badge(p, pos2(x, cy - 15.0), &folders.to_string(), "pastas", Icon::Folder) + 8.0;
         x += draw_badge(p, pos2(x, cy - 15.0), &files.to_string(), "arquivos", Icon::File) + 12.0;
         if bytes > 0 {
-            text(p, pos2(x, cy - 8.0), &format_size(bytes), font(12.0, 500), MUTED);
+            text(p, pos2(x, cy - 8.0), &format_size(bytes), font(12.0, 500), MUTED());
         }
 
         // Ações de seleção à direita (download em lote ainda não existe no núcleo: botão desabilitado).
@@ -1475,7 +2180,7 @@ impl App {
             }
             let sel_label = format!("{sel_count} selecionado(s)");
             let sw = text_width_p(p, &sel_label, font(12.0, 500));
-            text(p, pos2(rx - sw - 12.0, cy - 8.0), &sel_label, font(12.0, 500), FOREGROUND);
+            text(p, pos2(rx - sw - 12.0, cy - 8.0), &sel_label, font(12.0, 500), FOREGROUND());
         }
     }
 
@@ -1484,16 +2189,16 @@ impl App {
         if self.player_hidden || self.show_connect_modal() {
             return;
         }
-        p.rect_filled(full, CornerRadius::ZERO, OVERLAY);
+        p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
         let card = Rect::from_center_size(
             full.center(),
             vec2((full.width() - 80.0).min(1000.0), (full.height() - 80.0).min(700.0)),
         );
         draw_panel(p, card, RADIUS_CARD);
 
-        text(p, pos2(card.left() + 20.0, card.top() + 18.0), &truncate(&self.player_title, 70), font(18.0, 600), FOREGROUND);
+        text(p, pos2(card.left() + 20.0, card.top() + 18.0), &truncate(&self.player_title, 70), font(18.0, 600), FOREGROUND());
         let close = Rect::from_min_size(pos2(card.right() - 48.0, card.top() + 12.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, close, ui.scope_id().with("player-close"), Icon::X, MUTED, true, "Fechar player").clicked() {
+        if icon_button(ui, p, close, ui.scope_id().with("player-close"), Icon::X, MUTED(), true, "Fechar player").clicked() {
             if let Ok(pl) = player.lock() {
                 pl.stop();
             }
@@ -1533,7 +2238,7 @@ impl App {
             pp,
             ui.scope_id().with("player-pause"),
             if paused { Icon::Play } else { Icon::Pause },
-            FOREGROUND,
+            FOREGROUND(),
             true,
             if paused { "Reproduzir" } else { "Pausar" },
         )
@@ -1544,8 +2249,8 @@ impl App {
             }
         }
         let time = format!("{} / {}", mmss(pos), mmss(dur));
-        text(p, pos2(card.left() + 60.0, cy - 9.0), &time, font(12.0, 500), MUTED);
-        let slider = Rect::from_min_size(pos2(card.left() + 170.0, cy - 12.0), vec2((card.width() - 250.0).max(80.0), 24.0));
+        text(p, pos2(card.left() + 60.0, cy - 9.0), &time, font(12.0, 500), MUTED());
+        let slider = Rect::from_min_size(pos2(card.left() + 170.0, cy - 12.0), vec2((card.width() - 430.0).max(80.0), 24.0));
         let mut value = pos as f32;
         let resp = ui.put(
             slider,
@@ -1556,8 +2261,51 @@ impl App {
                 pl.seek(value as f64);
             }
         }
+
+        // Faixas de áudio/legenda: o legado não tinha, mas o mpv já expõe.
+        let audio_btn = Rect::from_min_size(pos2(card.right() - 260.0, cy - 16.0), vec2(120.0, 32.0));
+        if secondary_button(ui, p, audio_btn, ui.scope_id().with("player-audio"), "Áudio", true, "Faixa de áudio").clicked() {
+            self.track_menu = if self.track_menu.as_deref() == Some("audio") { None } else { Some("audio".to_owned()) };
+        }
+        let sub_btn = Rect::from_min_size(pos2(card.right() - 132.0, cy - 16.0), vec2(120.0, 32.0));
+        if secondary_button(ui, p, sub_btn, ui.scope_id().with("player-sub"), "Legendas", true, "Faixa de legenda").clicked() {
+            self.track_menu = if self.track_menu.as_deref() == Some("sub") { None } else { Some("sub".to_owned()) };
+        }
+
+        if let Some(kind) = self.track_menu.clone() {
+            let tracks: Vec<player::Track> = player.lock().map(|pl| pl.tracks()).unwrap_or_default();
+            let list: Vec<player::Track> = tracks.into_iter().filter(|t| t.kind == kind).collect();
+            let anchor = if kind == "audio" { audio_btn } else { sub_btn };
+            let rows = list.len().max(1);
+            let pw = 280.0;
+            let ph = rows as f32 * 34.0 + 16.0;
+            let panel = Rect::from_min_size(pos2(anchor.right() - pw, anchor.top() - ph - 6.0), vec2(pw, ph));
+            p.rect_filled(panel.translate(vec2(0.0, 3.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+            p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+            p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+            for (i, track) in list.iter().enumerate() {
+                let row = Rect::from_min_size(pos2(panel.left() + 8.0, panel.top() + 8.0 + i as f32 * 34.0), vec2(pw - 16.0, 32.0));
+                let r = ui.interact(row, ui.scope_id().with(("track", i)), Sense::click());
+                if r.hovered() {
+                    p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
+                }
+                text(p, pos2(row.left() + 30.0, row.center().y - 9.0), &truncate(&track.label(), 30), font(13.0, 500), FOREGROUND());
+                if track.selected {
+                    icons::draw(p, Rect::from_center_size(pos2(row.left() + 14.0, row.center().y), vec2(14.0, 14.0)), Icon::Check, PRIMARY(), 2.0);
+                }
+                if r.clicked() {
+                    if let Ok(pl) = player.lock() {
+                        pl.set_track(&kind, track.id);
+                    }
+                    self.track_menu = None;
+                }
+            }
+            if list.is_empty() {
+                text(p, pos2(panel.left() + 14.0, panel.top() + 16.0), "Nenhuma faixa disponível", font(12.0, 400), MUTED());
+            }
+        }
         if let Some(e) = err {
-            text(p, pos2(card.left() + 170.0, card.bottom() - 28.0), &truncate(&e, 80), font(11.0, 400), DESTRUCTIVE);
+            text(p, pos2(card.left() + 170.0, card.bottom() - 28.0), &truncate(&e, 80), font(11.0, 400), DESTRUCTIVE());
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
@@ -1567,41 +2315,66 @@ impl App {
 
         let header_h = 60.0;
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
-        p.hline(header.left()..=header.right(), header.bottom(), Stroke::new(1.0, BORDER_HALF));
+        p.hline(header.left()..=header.right(), header.bottom(), Stroke::new(1.0, BORDER_HALF()));
 
         let cy = header.center().y;
         icons::draw(
             p,
             Rect::from_min_size(pos2(header.left() + 16.0, cy - 9.0), vec2(18.0, 18.0)),
             Icon::Download,
-            PRIMARY,
+            PRIMARY(),
             2.0,
         );
-        text(p, pos2(header.left() + 42.0, cy - 10.0), "Transferências", font(18.0, 600), FOREGROUND);
+        text(p, pos2(header.left() + 42.0, cy - 10.0), "Transferências", font(18.0, 600), FOREGROUND());
 
-        // Botões de fila desabilitados (motor atual é sequencial, sem pausa/cancelar na UI).
+        // Fila: pausar/retomar todos os ativos e cancelar todos.
+        let jobs_now = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
+        let has_active = jobs_now.iter().any(|j| j.started && !j.cancelled && j.error.is_none());
+        let any_paused = jobs_now.iter().any(|j| j.started && j.pause.load(std::sync::atomic::Ordering::Relaxed));
         let cancel_r = Rect::from_min_size(pos2(header.right() - 44.0, cy - 16.0), vec2(32.0, 32.0));
         let pause_r = Rect::from_min_size(pos2(cancel_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
-        let _ = icon_button(
+        if icon_button(
             ui,
             p,
             pause_r,
             ui.scope_id().with("queue-pause"),
-            Icon::Pause,
-            MUTED,
-            false,
-            "Pausar fila (em breve)",
-        );
-        let _ = icon_button(
+            if any_paused { Icon::Play } else { Icon::Pause },
+            FOREGROUND(),
+            has_active,
+            if any_paused { "Retomar fila" } else { "Pausar fila" },
+        )
+        .clicked()
+        {
+            let pause = !any_paused;
+            for job in &jobs_now {
+                if job.started && !job.cancelled && job.error.is_none() {
+                    job.pause.store(pause, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        if icon_button(
             ui,
             p,
             cancel_r,
             ui.scope_id().with("queue-cancel"),
             Icon::X,
-            MUTED,
-            false,
-            "Cancelar fila (em breve)",
-        );
+            FOREGROUND(),
+            !jobs_now.is_empty(),
+            "Cancelar todas as transferências",
+        )
+        .clicked()
+        {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                for job in jobs.iter_mut() {
+                    if job.started {
+                        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        job.cancelled = true;
+                    }
+                }
+            }
+            self.save_queue();
+        }
 
         let list_rect = Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max).shrink(12.0);
         let jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
@@ -1611,13 +2384,13 @@ impl App {
                 p,
                 Rect::from_center_size(pos2(list_rect.center().x, list_rect.center().y - 22.0), vec2(28.0, 28.0)),
                 Icon::Download,
-                MUTED,
+                MUTED(),
                 2.0,
             );
             centered(p, list_rect.center().x, list_rect.center().y + 4.0, "Nenhuma transferência");
             let hint = "Clique em um arquivo para baixar";
             let hw = text_width_p(p, hint, font(12.0, 400));
-            text(p, pos2(list_rect.center().x - hw / 2.0, list_rect.center().y + 28.0), hint, font(12.0, 400), MUTED);
+            text(p, pos2(list_rect.center().x - hw / 2.0, list_rect.center().y + 28.0), hint, font(12.0, 400), MUTED());
             return;
         }
 
@@ -1632,57 +2405,86 @@ impl App {
 
         let clipped = p.with_clip_rect(p.clip_rect().intersect(list_rect));
         let tp = &clipped;
+        let mut resume: Option<usize> = None;
+        let mut cancelled_now: Vec<usize> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
             let y = list_rect.top() + i as f32 * (card_h + gap) - self.transfer_scroll;
             let card = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), card_h));
             if !list_rect.intersects(card) {
                 continue;
             }
-            p.rect_filled(card, CornerRadius::same(RADIUS_TABLE), SECONDARY_HALF);
-            p.rect_stroke(card, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+            p.rect_filled(card, CornerRadius::same(RADIUS_TABLE), SECONDARY_HALF());
+            p.rect_stroke(card, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
 
             let max_chars = ((card.width() - 72.0) / 7.5).max(12.0) as usize;
-            text(tp, pos2(card.left() + 12.0, card.top() + 10.0), &truncate(&job.name, max_chars), font(13.0, 500), FOREGROUND);
+            text(tp, pos2(card.left() + 12.0, card.top() + 10.0), &truncate(&job.name, max_chars), font(13.0, 500), FOREGROUND());
 
             let pct = if job.total > 0 {
                 (job.done.min(job.total) as f32 / job.total as f32 * 100.0).round() as u32
             } else {
                 0
             };
+            let paused = job.pause.load(std::sync::atomic::Ordering::Relaxed);
             let (status_label, status_color, bar_color) = if job.cancelled {
-                ("Cancelado".to_owned(), MUTED, MUTED)
-            } else if job.waiting {
-                ("Na fila".to_owned(), MUTED, MUTED)
+                ("Cancelado".to_owned(), MUTED(), MUTED())
             } else if let Some(e) = &job.error {
-                (format!("Erro: {}", truncate(e, 24)), DESTRUCTIVE, DESTRUCTIVE)
+                (format!("Erro: {}", truncate(e, 24)), DESTRUCTIVE(), DESTRUCTIVE())
             } else if job.total > 0 && job.done >= job.total {
-                ("Concluído".to_owned(), SUCCESS, SUCCESS)
+                ("Concluído".to_owned(), SUCCESS(), SUCCESS())
+            } else if paused || !job.started {
+                ("Pausado".to_owned(), WARNING(), WARNING())
+            } else if job.waiting {
+                ("Na fila".to_owned(), MUTED(), MUTED())
             } else {
-                (format!("{pct}%"), MUTED, PRIMARY)
+                (format!("{pct}%"), MUTED(), PRIMARY())
             };
 
             let sw = text_width_p(tp, &status_label, font(12.0, 500));
-            text(tp, pos2(card.right() - 48.0 - sw, card.top() + 11.0), &status_label, font(12.0, 500), status_color);
+            text(tp, pos2(card.right() - 84.0 - sw, card.top() + 11.0), &status_label, font(12.0, 500), status_color);
+
+            let active = !job.cancelled && job.error.is_none() && !(job.total > 0 && job.done >= job.total);
+            let play_btn = Rect::from_min_size(pos2(card.right() - 76.0, card.top() + 6.0), vec2(32.0, 32.0));
+            if icon_button(
+                ui,
+                tp,
+                play_btn,
+                ui.scope_id().with(("job-pause", i)),
+                if paused || !job.started { Icon::Play } else { Icon::Pause },
+                FOREGROUND(),
+                active,
+                if paused || !job.started { "Retomar" } else { "Pausar" },
+            )
+            .clicked()
+            {
+                if job.started {
+                    job.pause.store(!paused, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    resume = Some(i);
+                }
+            }
 
             let dis_btn = Rect::from_min_size(pos2(card.right() - 40.0, card.top() + 6.0), vec2(32.0, 32.0));
-            let active = !job.cancelled && job.error.is_none() && !(job.total > 0 && job.done >= job.total);
             if icon_button(
                 ui,
                 tp,
                 dis_btn,
                 ui.scope_id().with(("job-cancel", i)),
                 Icon::X,
-                MUTED,
+                MUTED(),
                 active,
                 "Cancelar download",
             )
             .clicked()
             {
-                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                if job.started {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    cancelled_now.push(i);
+                }
             }
 
             let bar = Rect::from_min_size(pos2(card.left() + 12.0, card.bottom() - 16.0), vec2(card.width() - 24.0, 4.0));
-            tp.rect_filled(bar, CornerRadius::same(2), BORDER);
+            tp.rect_filled(bar, CornerRadius::same(2), BORDER());
             if job.total > 0 {
                 let frac = (job.done.min(job.total) as f32 / job.total as f32).clamp(0.0, 1.0);
                 if frac > 0.0 {
@@ -1694,32 +2496,45 @@ impl App {
                 }
             }
         }
+        if let Some(i) = resume {
+            self.start_job(ui.ctx(), i);
+        }
+        if !cancelled_now.is_empty() {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                for i in cancelled_now {
+                    if let Some(job) = jobs.get_mut(i) {
+                        job.cancelled = true;
+                    }
+                }
+            }
+            self.save_queue();
+        }
     }
 
     fn connect_modal(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
-        p.rect_filled(full, CornerRadius::ZERO, OVERLAY);
+        p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
         let card = Rect::from_center_size(full.center(), vec2(440.0_f32.min(full.width() - 32.0), 240.0));
         draw_panel(p, card, RADIUS_CARD);
 
         let tile = Rect::from_min_size(card.min + vec2(28.0, 28.0), vec2(44.0, 44.0));
-        gradient_rect(p, tile, RADIUS_TILE, PRIMARY, PRIMARY_70);
-        icons::draw(p, Rect::from_center_size(tile.center(), vec2(22.0, 22.0)), Icon::Cloud, WHITE, 2.0);
+        gradient_rect(p, tile, RADIUS_TILE, PRIMARY(), PRIMARY_70());
+        icons::draw(p, Rect::from_center_size(tile.center(), vec2(22.0, 22.0)), Icon::Cloud, WHITE(), 2.0);
         let mut bx = tile.right() + 12.0;
-        bx += text(p, pos2(bx, tile.top() + 6.0), "Anitsu", font(24.0, 700), WHITE);
-        text(p, pos2(bx, tile.top() + 6.0), " Cloud", font(24.0, 700), PRIMARY);
+        bx += text(p, pos2(bx, tile.top() + 6.0), "Anitsu", font(24.0, 700), WHITE());
+        text(p, pos2(bx, tile.top() + 6.0), " Cloud", font(24.0, 700), PRIMARY());
 
         match &self.phase {
             Phase::Loading => {
-                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Conectando ao acervo", font(20.0, 600), FOREGROUND);
-                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "Carregando sessão salva e listagem inicial…", font(14.0, 400), MUTED);
+                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Conectando ao acervo", font(20.0, 600), FOREGROUND());
+                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "Carregando sessão salva e listagem inicial…", font(14.0, 400), MUTED());
             }
             Phase::LoggingIn => {
-                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Aguardando autorização", font(20.0, 600), FOREGROUND);
-                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "Conclua o login com Discord no navegador.", font(14.0, 400), MUTED);
+                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Aguardando autorização", font(20.0, 600), FOREGROUND());
+                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "Conclua o login com Discord no navegador.", font(14.0, 400), MUTED());
             }
             Phase::LoggedOut => {
-                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Entre para acessar o acervo", font(20.0, 600), FOREGROUND);
-                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "O login abre no navegador do sistema via Discord.", font(14.0, 400), MUTED);
+                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Entre para acessar o acervo", font(20.0, 600), FOREGROUND());
+                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "O login abre no navegador do sistema via Discord.", font(14.0, 400), MUTED());
                 let btn = Rect::from_min_size(pos2(card.left() + 28.0, card.bottom() - 64.0), vec2(200.0, 36.0));
                 if primary_button(ui, p, btn, ui.scope_id().with("login"), "Entrar com Discord", true, "Abrir login no navegador").clicked() {
                     self.login_start(ui.ctx());
@@ -1727,8 +2542,8 @@ impl App {
             }
             Phase::Error(e) => {
                 let err = e.clone();
-                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Falha na conexão", font(20.0, 600), FOREGROUND);
-                text(p, pos2(card.left() + 28.0, card.top() + 126.0), &truncate(&err, 48), font(14.0, 400), DESTRUCTIVE);
+                text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Falha na conexão", font(20.0, 600), FOREGROUND());
+                text(p, pos2(card.left() + 28.0, card.top() + 126.0), &truncate(&err, 48), font(14.0, 400), DESTRUCTIVE());
                 let btn = Rect::from_min_size(pos2(card.left() + 28.0, card.bottom() - 64.0), vec2(160.0, 36.0));
                 if primary_button(ui, p, btn, ui.scope_id().with("retry"), "Tentar de novo", true, "Reconectar").clicked() {
                     self.load_start(ui.ctx());
@@ -1739,38 +2554,38 @@ impl App {
     }
 
     fn other_modal(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect, modal: Modal) {
-        p.rect_filled(full, CornerRadius::ZERO, OVERLAY);
-        let w = 480.0_f32.min(full.width() - 32.0);
+        p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
+        let w = 520.0_f32.min(full.width() - 32.0);
         let h = match modal {
-            Modal::Settings => 430.0,
-            Modal::About => 320.0,
+            Modal::Settings => 612.0_f32.min(full.height() - 40.0),
+            Modal::About => 470.0_f32.min(full.height() - 40.0),
             Modal::FirstRun => 300.0,
         };
         let card = Rect::from_center_size(full.center(), vec2(w, h));
         draw_panel(p, card, RADIUS_CARD);
 
         let close_btn = Rect::from_min_size(pos2(card.right() - 48.0, card.top() + 16.0), vec2(32.0, 32.0));
-        if icon_button(ui, p, close_btn, ui.scope_id().with("modal-close-x"), Icon::X, MUTED, true, "Fechar").clicked() {
+        if icon_button(ui, p, close_btn, ui.scope_id().with("modal-close-x"), Icon::X, MUTED(), true, "Fechar").clicked() {
             self.close_modal();
             return;
         }
 
         match modal {
             Modal::Settings => {
-                text(p, pos2(card.left() + 24.0, card.top() + 20.0), "Configurações", font(20.0, 600), FOREGROUND);
+                text(p, pos2(card.left() + 24.0, card.top() + 20.0), "Configurações", font(20.0, 600), FOREGROUND());
                 let mut y = card.top() + 64.0;
 
-                text(p, pos2(card.left() + 24.0, y), "Destino dos downloads", font(13.0, 500), FOREGROUND);
+                text(p, pos2(card.left() + 24.0, y), "Destino dos downloads", font(13.0, 500), FOREGROUND());
                 y += 22.0;
                 let dest_box = Rect::from_min_size(pos2(card.left() + 24.0, y), vec2(card.width() - 48.0, 36.0));
-                p.rect_filled(dest_box, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
-                p.rect_stroke(dest_box, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+                p.rect_filled(dest_box, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                p.rect_stroke(dest_box, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
                 ui.put(
                     dest_box.shrink2(vec2(10.0, 7.0)),
                     egui::TextEdit::singleline(&mut self.settings.download_dir)
                         .frame(egui::Frame::NONE)
                         .font(font(13.0, 400))
-                        .text_color(FOREGROUND),
+                        .text_color(FOREGROUND()),
                 );
                 y += 52.0;
 
@@ -1783,20 +2598,20 @@ impl App {
                 .enumerate()
                 {
                     let x = card.left() + 24.0 + i as f32 * (col_w + 12.0);
-                    text(p, pos2(x, y), label, font(13.0, 500), FOREGROUND);
+                    text(p, pos2(x, y), label, font(13.0, 500), FOREGROUND());
                     let box_r = Rect::from_min_size(pos2(x, y + 22.0), vec2(col_w, 36.0));
-                    p.rect_filled(box_r, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
-                    p.rect_stroke(box_r, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
-                    text(p, pos2(box_r.left() + 12.0, box_r.center().y - 9.0), &value.to_string(), font(14.0, 500), FOREGROUND);
+                    p.rect_filled(box_r, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                    p.rect_stroke(box_r, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
+                    text(p, pos2(box_r.left() + 12.0, box_r.center().y - 9.0), &value.to_string(), font(14.0, 500), FOREGROUND());
                     let minus = Rect::from_min_size(pos2(box_r.right() - 64.0, box_r.top() + 4.0), vec2(28.0, 28.0));
                     let plus = Rect::from_min_size(pos2(box_r.right() - 34.0, box_r.top() + 4.0), vec2(28.0, 28.0));
                     for (rect, sym, delta) in [(minus, "-", -1i32), (plus, "+", 1)] {
                         let resp = ui.interact(rect, ui.scope_id().with(("step", i, sym)), Sense::click());
                         if resp.hovered() {
-                            p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED);
+                            p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
                         }
                         let sw = text_width_p(p, sym, font(14.0, 600));
-                        text(p, pos2(rect.center().x - sw / 2.0, rect.center().y - 9.0), sym, font(14.0, 600), FOREGROUND);
+                        text(p, pos2(rect.center().x - sw / 2.0, rect.center().y - 9.0), sym, font(14.0, 600), FOREGROUND());
                         if resp.clicked() {
                             *value = (*value as i32 + delta).clamp(min as i32, 4) as u32;
                         }
@@ -1804,16 +2619,84 @@ impl App {
                 }
                 y += 70.0;
 
-                text(p, pos2(card.left() + 24.0, y), "Tema", font(13.0, 500), FOREGROUND);
-                text(p, pos2(card.right() - 90.0, y), "em breve", font(11.0, 500), MUTED);
-                let thm_box = Rect::from_min_size(pos2(card.left() + 24.0, y + 22.0), vec2(card.width() - 48.0, 36.0));
-                p.rect_filled(thm_box, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF);
-                p.rect_stroke(thm_box, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
-                text(p, pos2(thm_box.left() + 12.0, thm_box.center().y - 8.0), "Anitsu Cloud (Escuro)", font(13.0, 400), MUTED);
+                // Tema claro/escuro.
+                text(p, pos2(card.left() + 24.0, y), "Tema", font(13.0, 500), FOREGROUND());
+                let theme_w = (card.width() - 60.0) / 2.0;
+                for (i, (label, value)) in [("Escuro", "dark"), ("Claro", "light")].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(card.left() + 24.0 + i as f32 * (theme_w + 12.0), y + 22.0), vec2(theme_w, 34.0));
+                    let active = self.settings.theme == value;
+                    let resp = ui.interact(r, ui.scope_id().with(("theme", value)), Sense::click());
+                    if active {
+                        p.rect_filled(r, CornerRadius::same(RADIUS_CONTROL), PRIMARY());
+                    } else {
+                        p.rect_filled(r, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                        p.rect_stroke(r, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
+                    }
+                    let tw = text_width_p(p, label, font(13.0, 500));
+                    text(p, pos2(r.center().x - tw / 2.0, r.center().y - 9.0), label, font(13.0, 500), if active { WHITE() } else { FOREGROUND() });
+                    if resp.clicked() {
+                        self.settings.theme = value.to_owned();
+                    }
+                }
                 y += 66.0;
 
+                // Player: embutido (libmpv) ou executáveis externos.
+                text(p, pos2(card.left() + 24.0, y), "Player", font(13.0, 500), FOREGROUND());
+                let pw = (card.width() - 68.0) / 3.0;
+                for (i, (label, value)) in [("Embutido", "embedded"), ("MPV externo", "mpv"), ("VLC", "vlc")].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(card.left() + 24.0 + i as f32 * (pw + 10.0), y + 22.0), vec2(pw, 34.0));
+                    let active = self.settings.player == value;
+                    let resp = ui.interact(r, ui.scope_id().with(("player", value)), Sense::click());
+                    if active {
+                        p.rect_filled(r, CornerRadius::same(RADIUS_CONTROL), PRIMARY());
+                    } else {
+                        p.rect_filled(r, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                        p.rect_stroke(r, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
+                    }
+                    let tw = text_width_p(p, label, font(12.0, 500));
+                    text(p, pos2(r.center().x - tw / 2.0, r.center().y - 8.0), label, font(12.0, 500), if active { WHITE() } else { FOREGROUND() });
+                    if resp.clicked() {
+                        self.settings.player = value.to_owned();
+                    }
+                }
+                y += 66.0;
+
+                // Caminhos dos executáveis externos (vazio = procurar no PATH).
+                for (i, (label, value)) in [
+                    ("Executável do MPV (vazio = PATH)", &mut self.settings.mpv_path),
+                    ("Executável do VLC (vazio = padrão)", &mut self.settings.vlc_path),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = card.left() + 24.0 + i as f32 * (theme_w + 12.0);
+                    text(p, pos2(x, y), label, font(11.0, 500), MUTED());
+                    let r = Rect::from_min_size(pos2(x, y + 18.0), vec2(theme_w, 34.0));
+                    p.rect_filled(r, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                    p.rect_stroke(r, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
+                    ui.put(
+                        r.shrink2(vec2(8.0, 6.0)),
+                        egui::TextEdit::singleline(value)
+                            .frame(egui::Frame::NONE)
+                            .font(font(12.0, 400))
+                            .text_color(FOREGROUND()),
+                    );
+                }
+                y += 62.0;
+
+                let chk_hit = Rect::from_min_size(pos2(card.left() + 24.0, y), vec2(28.0, 28.0));
+                let chk_vis = Rect::from_center_size(chk_hit.center(), vec2(20.0, 20.0));
+                let checked = self.settings.catalog;
+                if draw_checkbox(ui, p, chk_hit, chk_vis, ui.scope_id().with("catalog-toggle"), checked) {
+                    self.settings.catalog = !checked;
+                }
+                paint_checkbox(p, chk_vis, self.settings.catalog);
+                text(p, pos2(card.left() + 58.0, y + 5.0), "Abrir no modo catálogo", font(13.0, 500), FOREGROUND());
+                text(p, pos2(card.left() + 58.0, y + 24.0), "Busca local no catálogo do Anitsu, sem varrer o acervo.", font(11.0, 400), MUTED());
+                y += 56.0;
+
                 if let Some(err) = &self.settings_error {
-                    text(p, pos2(card.left() + 24.0, y), &truncate(err, 60), font(12.0, 400), DESTRUCTIVE);
+                    text(p, pos2(card.left() + 24.0, y), &truncate(err, 60), font(12.0, 400), DESTRUCTIVE());
                 }
 
                 let cancel_btn = Rect::from_min_size(pos2(card.right() - 236.0, card.bottom() - 56.0), vec2(100.0, 36.0));
@@ -1822,35 +2705,55 @@ impl App {
                 }
                 let save_btn = Rect::from_min_size(pos2(card.right() - 124.0, card.bottom() - 56.0), vec2(100.0, 36.0));
                 if primary_button(ui, p, save_btn, ui.scope_id().with("settings-save"), "Salvar", true, "Salvar preferências").clicked() {
-                    self.save_settings();
+                    self.save_settings(ui.ctx());
                 }
             }
             Modal::About => {
                 let mut bx = card.left() + 24.0;
-                bx += text(p, pos2(bx, card.top() + 20.0), "Anitsu", font(20.0, 700), WHITE);
-                text(p, pos2(bx, card.top() + 20.0), " Cloud • AniGUI", font(20.0, 700), PRIMARY);
-                text(p, pos2(card.left() + 24.0, card.top() + 48.0), &format!("Versão v{}", env!("CARGO_PKG_VERSION")), font(13.0, 500), MUTED);
+                bx += text(p, pos2(bx, card.top() + 20.0), "Ani", font(22.0, 700), FOREGROUND());
+                text(p, pos2(bx, card.top() + 20.0), "GUI", font(22.0, 700), PRIMARY());
+                text(p, pos2(card.left() + 24.0, card.top() + 50.0), &format!("v{}", env!("CARGO_PKG_VERSION")), font(12.0, 500), MUTED());
 
-                let box_r = Rect::from_min_size(pos2(card.left() + 24.0, card.top() + 80.0), vec2(card.width() - 48.0, 148.0));
-                p.rect_filled(box_r, CornerRadius::same(RADIUS_TABLE), SECONDARY_HALF);
-                p.rect_stroke(box_r, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+                let mut y = card.top() + 86.0;
+                let width = card.width() - 48.0;
+                text(p, pos2(card.left() + 24.0, y), "Créditos:", font(15.0, 700), FOREGROUND());
+                y += 26.0;
 
-                let lines = [
-                    ("Créditos:", FOREGROUND, 600),
-                    ("• Anitsu Cloud por Skap", MUTED, 400),
-                    ("• AniGUI legado: Mahakali, ViniciusXL, ZLKing, KingVegeta", MUTED, 400),
-                    ("• Projeto: https://nuvem.anitsu.moe", PRIMARY, 500),
-                ];
-                for (i, (line_str, col, wt)) in lines.iter().enumerate() {
-                    text(p, pos2(box_r.left() + 14.0, box_r.top() + 14.0 + i as f32 * 26.0), line_str, font(13.0, *wt), *col);
+                text(p, pos2(card.left() + 24.0, y), "AniGUI Legado:", font(13.0, 700), PRIMARY());
+                y += 20.0;
+                for line in [
+                    "Mahakali — Primeira Ideia, Streaming e desenvolvimento das primeiras versões.",
+                    "ViniciusXL & ZLKing — Sistema de busca, integração com a JikanAPI e renovação de sessão.",
+                    "KingVegeta — Sistema de Login, Interface e Modo Catálogo.",
+                ] {
+                    y += paragraph(p, pos2(card.left() + 24.0, y), width, line, font(12.0, 400), FOREGROUND()) + 6.0;
                 }
-                let made_y = box_r.top() + 120.0;
-                let mut mx = box_r.left() + 14.0;
-                mx += text(p, pos2(mx, made_y), "Feito com ", font(12.0, 400), MUTED);
-                icons::draw(p, Rect::from_min_size(pos2(mx + 2.0, made_y + 1.0), vec2(12.0, 12.0)), Icon::Heart, PRIMARY, 1.6);
-                mx += 18.0;
-                mx += text(p, pos2(mx, made_y), " por ", font(12.0, 400), MUTED);
-                text(p, pos2(mx, made_y), "Skap", font(12.0, 600), FOREGROUND);
+                y += 6.0;
+                text(p, pos2(card.left() + 24.0, y), "AniGUI Rust:", font(13.0, 700), PRIMARY());
+                y += 20.0;
+                y += paragraph(
+                    p,
+                    pos2(card.left() + 24.0, y),
+                    width,
+                    "Bryan_ — Cliente nativo em Rust: login Discord, downloads paralelos com retomada, player libmpv embutido e players externos.",
+                    font(12.0, 400),
+                    FOREGROUND(),
+                ) + 14.0;
+
+                let prefix = "Anitsu Cloud feito com ";
+                let suffix = " por Skap";
+                let pw = text_width_p(p, prefix, font(12.0, 500));
+                let sw = text_width_p(p, suffix, font(12.0, 500));
+                let start = card.center().x - (pw + 16.0 + sw) / 2.0;
+                text(p, pos2(start, y), prefix, font(12.0, 500), MUTED());
+                icons::draw(
+                    p,
+                    Rect::from_min_size(pos2(start + pw + 2.0, y + 1.0), vec2(12.0, 12.0)),
+                    Icon::Heart,
+                    PRIMARY(),
+                    1.6,
+                );
+                text(p, pos2(start + pw + 16.0, y), suffix, font(12.0, 500), MUTED());
 
                 let ok_btn = Rect::from_min_size(pos2(card.right() - 124.0, card.bottom() - 56.0), vec2(100.0, 36.0));
                 if primary_button(ui, p, ok_btn, ui.scope_id().with("about-ok"), "Fechar", true, "Fechar").clicked() {
@@ -1858,8 +2761,8 @@ impl App {
                 }
             }
             Modal::FirstRun => {
-                text(p, pos2(card.left() + 24.0, card.top() + 20.0), "Bem-vindo ao AniGUI", font(20.0, 600), FOREGROUND);
-                text(p, pos2(card.left() + 24.0, card.top() + 48.0), "Resumo rápido de como o app funciona:", font(13.0, 400), MUTED);
+                text(p, pos2(card.left() + 24.0, card.top() + 20.0), "Bem-vindo ao AniGUI", font(20.0, 600), FOREGROUND());
+                text(p, pos2(card.left() + 24.0, card.top() + 48.0), "Resumo rápido de como o app funciona:", font(13.0, 400), MUTED());
 
                 let items = [
                     ("1. Login", "Autenticação OAuth via Discord; a sessão fica protegida no cofre do sistema."),
@@ -1868,8 +2771,8 @@ impl App {
                 ];
                 let mut y = card.top() + 84.0;
                 for (title_s, desc_s) in items {
-                    text(p, pos2(card.left() + 24.0, y), title_s, font(14.0, 600), PRIMARY);
-                    text(p, pos2(card.left() + 24.0, y + 20.0), desc_s, font(12.0, 400), FOREGROUND);
+                    text(p, pos2(card.left() + 24.0, y), title_s, font(14.0, 600), PRIMARY());
+                    text(p, pos2(card.left() + 24.0, y + 20.0), desc_s, font(12.0, 400), FOREGROUND());
                     y += 48.0;
                 }
 
@@ -1883,14 +2786,14 @@ impl App {
 }
 
 fn draw_panel(p: &egui::Painter, rect: Rect, radius: u8) {
-    p.rect_filled(rect.translate(vec2(0.0, 2.0)), CornerRadius::same(radius), SHADOW);
-    p.rect_filled(rect, CornerRadius::same(radius), SURFACE);
-    p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+    p.rect_filled(rect.translate(vec2(0.0, 2.0)), CornerRadius::same(radius), SHADOW());
+    p.rect_filled(rect, CornerRadius::same(radius), SURFACE());
+    p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
 }
 
 fn draw_focus_ring(p: &egui::Painter, rect: Rect, radius: u8, has_focus: bool) {
     if has_focus {
-        p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(3.0, PRIMARY_HALF), StrokeKind::Outside);
+        p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(3.0, PRIMARY_HALF()), StrokeKind::Outside);
     }
 }
 
@@ -1907,13 +2810,13 @@ fn icon_button(
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense).on_hover_text(tooltip);
     if enabled && resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED);
+        p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
     }
     draw_focus_ring(p, rect, RADIUS_CONTROL, enabled && resp.has_focus());
     let draw_color = if !enabled {
         Color32::from_rgba_premultiplied(color.r() / 2, color.g() / 2, color.b() / 2, 128)
     } else if resp.hovered() {
-        PRIMARY
+        PRIMARY()
     } else {
         color
     };
@@ -1933,14 +2836,14 @@ fn primary_button(
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense).on_hover_text(tooltip);
     let bg = if !enabled {
-        PRIMARY_HALF
+        PRIMARY_HALF()
     } else if resp.hovered() {
-        PRIMARY_HOVER
+        PRIMARY_HOVER()
     } else {
-        PRIMARY
+        PRIMARY()
     };
     let fg = if enabled {
-        WHITE
+        WHITE()
     } else {
         Color32::from_rgba_premultiplied(128, 128, 128, 128)
     };
@@ -1963,12 +2866,12 @@ fn secondary_button(
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense).on_hover_text(tooltip);
     let bg = if enabled && resp.hovered() {
-        SURFACE_ELEVATED
+        SURFACE_ELEVATED()
     } else {
-        SECONDARY_HALF
+        SECONDARY_HALF()
     };
     p.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), bg);
-    p.rect_stroke(rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF), StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
     draw_focus_ring(p, rect, RADIUS_CONTROL, enabled && resp.has_focus());
     let tw = text_width_p(p, label, font(14.0, 500));
     text(
@@ -1976,7 +2879,7 @@ fn secondary_button(
         pos2(rect.center().x - tw / 2.0, rect.center().y - 9.0),
         label,
         font(14.0, 500),
-        if enabled { FOREGROUND } else { MUTED },
+        if enabled { FOREGROUND() } else { MUTED() },
     );
     resp
 }
@@ -1984,17 +2887,17 @@ fn secondary_button(
 fn draw_badge(p: &egui::Painter, pos: Pos2, count: &str, label: &str, icon: Icon) -> f32 {
     let w = 12.0 + 12.0 + 6.0 + text_width_p(p, count, font(12.0, 600)) + 4.0 + text_width_p(p, label, font(12.0, 500)) + 12.0;
     let r = Rect::from_min_size(pos, vec2(w, 30.0));
-    p.rect_filled(r, CornerRadius::same(15), SURFACE_ELEVATED);
+    p.rect_filled(r, CornerRadius::same(15), SURFACE_ELEVATED());
     icons::draw(
         p,
         Rect::from_min_size(pos2(r.left() + 12.0, r.center().y - 6.0), vec2(12.0, 12.0)),
         icon,
-        MUTED,
+        MUTED(),
         1.6,
     );
     let tx = r.left() + 12.0 + 12.0 + 6.0;
-    let cw = text(p, pos2(tx, r.center().y - 8.0), count, font(12.0, 600), FOREGROUND);
-    text(p, pos2(tx + cw + 4.0, r.center().y - 8.0), label, font(12.0, 500), MUTED);
+    let cw = text(p, pos2(tx, r.center().y - 8.0), count, font(12.0, 600), FOREGROUND());
+    text(p, pos2(tx + cw + 4.0, r.center().y - 8.0), label, font(12.0, 500), MUTED());
     w
 }
 
@@ -2014,11 +2917,11 @@ fn draw_checkbox(
 
 fn paint_checkbox(p: &egui::Painter, visual: Rect, checked: bool) {
     if checked {
-        p.rect_filled(visual, CornerRadius::same(RADIUS_CHECKBOX), PRIMARY);
-        icons::draw(p, Rect::from_center_size(visual.center(), vec2(14.0, 14.0)), Icon::Check, WHITE, 2.2);
+        p.rect_filled(visual, CornerRadius::same(RADIUS_CHECKBOX), PRIMARY());
+        icons::draw(p, Rect::from_center_size(visual.center(), vec2(14.0, 14.0)), Icon::Check, WHITE(), 2.2);
     } else {
-        p.rect_filled(visual, CornerRadius::same(RADIUS_CHECKBOX), SURFACE);
-        p.rect_stroke(visual, CornerRadius::same(RADIUS_CHECKBOX), Stroke::new(2.0, BORDER), StrokeKind::Inside);
+        p.rect_filled(visual, CornerRadius::same(RADIUS_CHECKBOX), SURFACE());
+        p.rect_stroke(visual, CornerRadius::same(RADIUS_CHECKBOX), Stroke::new(2.0, BORDER()), StrokeKind::Inside);
     }
 }
 
@@ -2026,6 +2929,55 @@ fn load_saved() -> Result<Option<Value>, String> {
     let Some(raw) = vault::load()? else { return Ok(None) };
     let session: Value = serde_json::from_str(&raw).map_err(|e| format!("sessão salva inválida: {e}"))?;
     Ok(Some(session))
+}
+
+fn queue_file() -> std::path::PathBuf {
+    vault::data_dir().join("queue.json")
+}
+
+fn load_queue() -> Vec<Job> {
+    let Ok(raw) = std::fs::read_to_string(queue_file()) else { return Vec::new() };
+    let items: Vec<QueueItem> = serde_json::from_str(&raw).unwrap_or_default();
+    items
+        .into_iter()
+        // Destino já completo não volta para a fila.
+        .filter(|i| !std::path::Path::new(&i.dest).exists())
+        .map(|i| Job {
+            name: i.name,
+            remote: i.remote,
+            dest: std::path::PathBuf::from(i.dest),
+            done: i.done,
+            total: i.total,
+            error: None,
+            waiting: false,
+            cancelled: false,
+            started: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        })
+        .collect()
+}
+
+/// Nome de exibição do Discord (`global_name`), não o @.
+fn discord_name(session: &Value) -> Option<String> {
+    let token = session["provider_token"].as_str()?;
+    let http = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent("AniGUI/0.3")
+        .build()
+        .ok()?;
+    let body: Value = http
+        .get("https://discord.com/api/users/@me")
+        .bearer_auth(token)
+        .send()
+        .ok()?
+        .json()
+        .ok()?;
+    body["global_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| body["username"].as_str())
+        .map(|s| s.trim().to_owned())
 }
 
 fn session_client(session: Value) -> Result<(Value, anitsu::Client), String> {
@@ -2188,7 +3140,7 @@ fn format_size(bytes: i64) -> String {
 
 fn centered(p: &egui::Painter, cx: f32, y: f32, msg: &str) {
     let w = text_width_p(p, msg, font(16.0, 400));
-    text(p, pos2(cx - w / 2.0, y), msg, font(16.0, 400), MUTED);
+    text(p, pos2(cx - w / 2.0, y), msg, font(16.0, 400), MUTED());
 }
 
 fn gradient_rect(p: &egui::Painter, r: Rect, radius: u8, from: Color32, to: Color32) {
@@ -2223,9 +3175,32 @@ fn text_width_p(p: &egui::Painter, s: &str, f: FontId) -> f32 {
     p.layout_no_wrap(s.to_owned(), f, Color32::WHITE).size().x
 }
 
+/// Texto com quebra de linha; devolve a altura ocupada.
+fn paragraph(p: &egui::Painter, pos: Pos2, width: f32, s: &str, f: FontId, color: Color32) -> f32 {
+    let galley = p.layout(s.to_owned(), f, color, width);
+    let h = galley.size().y;
+    p.galley(pos, galley, color);
+    h
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll(ui.ctx());
+        self.poll_catalog(ui.ctx());
+        self.poll_covers(ui.ctx());
+
+        let now = ui.input(|i| i.time);
+        if now >= self.queue_at {
+            let active = self
+                .jobs
+                .lock()
+                .map(|j| j.iter().any(|job| job.started || job.waiting || (job.pause.load(std::sync::atomic::Ordering::Relaxed) && job.error.is_none())))
+                .unwrap_or(false);
+            if active {
+                self.save_queue();
+                self.queue_at = now + 2.0;
+            }
+        }
 
         if matches!(self.phase, Phase::Ready)
             && !self.query.trim().is_empty()
@@ -2240,7 +3215,8 @@ impl eframe::App for App {
         self.canvas(ui);
 
         if let Some(left) = self.frames_left.as_mut() {
-            if *left == 8 && !self.screenshot_sent {
+            let shot_at = if self.demo { 120 } else { 8 };
+            if *left == shot_at && !self.screenshot_sent {
                 self.screenshot_sent = true;
                 if std::env::var_os("ANIGUI_SCREENSHOT").is_some() {
                     let cb = egui::ScreenshotCallback::new(|img| {
@@ -2335,6 +3311,14 @@ fn fetch_avatar(session: &Value) -> Option<Vec<u8>> {
     }
     let bytes = resp.bytes().ok()?.to_vec();
     (bytes.len() <= 2_000_000).then_some(bytes)
+}
+
+fn decode_cover(ctx: &egui::Context, bytes: &[u8], key: i64) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = img.thumbnail(300, 420).to_rgba8();
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture(format!("cover-{key}"), color, egui::TextureOptions::LINEAR))
 }
 
 fn decode_avatar(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
@@ -2477,16 +3461,17 @@ fn dl_cmd(path: String, resume: bool, stop_at: Option<u64>, ranges: u32) -> efra
         }
     };
     let started = std::time::Instant::now();
+    let pause = AtomicBool::new(false);
     let mut result: Result<u64, anitsu::Error>;
     if ranges > 1 {
         let cb: &(dyn Fn(u64, u64) + Send + Sync) = &report;
-        result = client.download_parallel(&path, &dest, ranges, cb, &cancel);
+        result = client.download_parallel(&path, &dest, ranges, cb, &cancel, &pause);
         if matches!(result, Err(anitsu::Error::RangeIgnored)) {
             clear_parallel_parts(&dest, ranges as usize);
-            result = client.download(&path, &dest, &mut report, &cancel);
+            result = client.download(&path, &dest, &mut report, &cancel, &pause);
         }
     } else {
-        result = client.download(&path, &dest, &mut report, &cancel);
+        result = client.download(&path, &dest, &mut report, &cancel, &pause);
     }
     match result {
         Ok(bytes) => {
@@ -2645,6 +3630,17 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--net-check") {
         return net_check();
     }
+    if args.iter().any(|a| a == "--catalog") {
+        let mut report = |done: usize, total: usize| println!("CATALOG {done}/{total}");
+        match catalog::fetch(&mut report) {
+            Ok(entries) => println!("CATALOG_OK n={}", entries.len()),
+            Err(e) => {
+                eprintln!("FALHOU catálogo: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--login-live") {
         return live_check();
     }
@@ -2663,7 +3659,7 @@ fn main() -> eframe::Result<()> {
         "AniGUI",
         options,
         Box::new(move |cc| {
-            let frames = if demo { 12 } else { 420 };
+            let frames = if demo { 180 } else { 420 };
             Ok(Box::new(App::new(cc, smoke.then_some(frames), view, demo)))
         }),
     )
