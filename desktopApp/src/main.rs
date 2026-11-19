@@ -4,6 +4,7 @@
 mod anitsu;
 mod auth;
 mod icons;
+mod player;
 mod settings;
 mod theme;
 mod vault;
@@ -97,6 +98,11 @@ struct App {
     settings: settings::Settings,
     settings_backup: Option<settings::Settings>,
     settings_error: Option<String>,
+    player: Option<player::SharedPlayer>,
+    player_title: String,
+    player_error: Option<String>,
+    player_hidden: bool,
+    pending_play: Option<String>,
 }
 
 impl App {
@@ -132,12 +138,25 @@ impl App {
             settings: settings::load(),
             settings_backup: None,
             settings_error: None,
+            player: None,
+            player_title: String::new(),
+            player_error: None,
+            player_hidden: true,
+            pending_play: None,
         };
         if demo {
             app.phase = Phase::Ready;
             app.listing = Some(demo_listing());
         } else {
             app.load_start(&cc.egui_ctx);
+        }
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(path) = arg_value(&args, "--play") {
+            let title = path.rsplit(['/', '\\']).next().unwrap_or("Player").to_owned();
+            app.open_player_url(&cc.egui_ctx, path, title, None);
+        }
+        if let Some(path) = arg_value(&args, "--play-remote") {
+            app.pending_play = Some(path);
         }
         app
     }
@@ -268,6 +287,26 @@ impl App {
                 Err(e) => Msg::Failed(e.to_string()),
             }
         });
+    }
+
+    fn open_player(&mut self, ctx: &egui::Context, remote: String, title: String) {
+        let cookie = self
+            .session
+            .as_ref()
+            .and_then(|s| auth::cookie_from_session(s).ok());
+        self.open_player_url(ctx, remote_url(&remote), title, cookie);
+    }
+
+    fn open_player_url(&mut self, ctx: &egui::Context, url: String, title: String, cookie: Option<String>) {
+        match player::Player::new(ctx.clone(), url, cookie) {
+            Ok(p) => {
+                self.player = Some(Arc::new(Mutex::new(p)));
+                self.player_title = title;
+                self.player_hidden = false;
+                self.player_error = None;
+            }
+            Err(e) => self.player_error = Some(e),
+        }
     }
 
     fn close_modal(&mut self) {
@@ -429,6 +468,10 @@ impl App {
                         self.avatar = Some(tex);
                     }
                 }
+                if let Some(remote) = self.pending_play.take() {
+                    let title = remote.rsplit('/').next().unwrap_or("Player").to_owned();
+                    self.open_player(ctx, remote, title);
+                }
             }
             Msg::LoggedOut => {
                 self.session = None;
@@ -529,6 +572,7 @@ impl App {
         } else if let Some(modal) = self.modal {
             self.other_modal(ui, &painter, full, modal);
         }
+        self.player_overlay(ui, &painter, full);
     }
 
     fn browser_panel(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
@@ -1141,6 +1185,7 @@ impl App {
         let p = &clipped;
         let mut navigate = None;
         let mut download = None;
+        let mut play = None;
 
         for (i, entry) in files.iter().enumerate() {
             let row = i / cols;
@@ -1183,6 +1228,8 @@ impl App {
                 } else {
                     self.selected.insert(entry.name.clone());
                 }
+            } else if resp.double_clicked() && !entry.is_directory {
+                play = Some((join_path(&self.path, &entry.name), entry.name.clone()));
             } else if resp.clicked() {
                 if entry.is_directory {
                     navigate = Some(join_path(&self.path, &entry.name));
@@ -1255,6 +1302,9 @@ impl App {
         if let Some((remote, name, size)) = download {
             self.start_download(ui.ctx(), remote, name, size);
         }
+        if let Some((remote, name)) = play {
+            self.open_player(ui.ctx(), remote, name);
+        }
     }
 
     fn table(&mut self, ui: &mut egui::Ui, p: &egui::Painter, clip: Rect, files: &[FileInfo]) {
@@ -1304,6 +1354,7 @@ impl App {
 
         let mut navigate = None;
         let mut download = None;
+        let mut play = None;
 
         for (i, entry) in files.iter().enumerate() {
             let y = head.bottom() + i as f32 * 49.0;
@@ -1365,7 +1416,9 @@ impl App {
             let act_tip = if entry.is_directory { "Abrir pasta" } else { "Baixar arquivo" };
             let act_resp = icon_button(ui, p, act_btn, ui.scope_id().with(("tbl-act", i)), act_icon, MUTED, true, act_tip);
 
-            if resp.clicked() || act_resp.clicked() {
+            if resp.double_clicked() && !entry.is_directory {
+                play = Some((join_path(&self.path, &entry.name), entry.name.clone()));
+            } else if resp.clicked() || act_resp.clicked() {
                 if entry.is_directory {
                     navigate = Some(join_path(&self.path, &entry.name));
                 } else {
@@ -1379,6 +1432,9 @@ impl App {
         }
         if let Some((remote, name, size)) = download {
             self.start_download(ui.ctx(), remote, name, size);
+        }
+        if let Some((remote, name)) = play {
+            self.open_player(ui.ctx(), remote, name);
         }
     }
 
@@ -1421,6 +1477,89 @@ impl App {
             let sw = text_width_p(p, &sel_label, font(12.0, 500));
             text(p, pos2(rx - sw - 12.0, cy - 8.0), &sel_label, font(12.0, 500), FOREGROUND);
         }
+    }
+
+    fn player_overlay(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
+        let Some(player) = self.player.clone() else { return };
+        if self.player_hidden || self.show_connect_modal() {
+            return;
+        }
+        p.rect_filled(full, CornerRadius::ZERO, OVERLAY);
+        let card = Rect::from_center_size(
+            full.center(),
+            vec2((full.width() - 80.0).min(1000.0), (full.height() - 80.0).min(700.0)),
+        );
+        draw_panel(p, card, RADIUS_CARD);
+
+        text(p, pos2(card.left() + 20.0, card.top() + 18.0), &truncate(&self.player_title, 70), font(18.0, 600), FOREGROUND);
+        let close = Rect::from_min_size(pos2(card.right() - 48.0, card.top() + 12.0), vec2(32.0, 32.0));
+        if icon_button(ui, p, close, ui.scope_id().with("player-close"), Icon::X, MUTED, true, "Fechar player").clicked() {
+            if let Ok(pl) = player.lock() {
+                pl.stop();
+            }
+            self.player_hidden = true;
+            return;
+        }
+
+        let avail = Rect::from_min_max(
+            pos2(card.left() + 16.0, card.top() + 56.0),
+            pos2(card.right() - 16.0, card.bottom() - 72.0),
+        );
+        let (vw, vh) = if avail.width() / avail.height() > 16.0 / 9.0 {
+            (avail.height() * 16.0 / 9.0, avail.height())
+        } else {
+            (avail.width(), avail.width() * 9.0 / 16.0)
+        };
+        let video = Rect::from_center_size(avail.center(), vec2(vw.max(1.0), vh.max(1.0)));
+        p.rect_filled(video, CornerRadius::same(6), Color32::BLACK);
+
+        let cb_player = player.clone();
+        let callback = egui_glow::CallbackFn::new(move |info, painter| {
+            if let Ok(mut pl) = cb_player.lock() {
+                pl.render(painter.gl(), info);
+            }
+        });
+        ui.painter().add(egui::PaintCallback { rect: video, callback: Arc::new(callback) });
+
+        let (pos, dur, paused, err) = match player.lock() {
+            Ok(pl) => (pl.time_pos(), pl.duration(), pl.paused(), pl.error.clone()),
+            Err(_) => (0.0, 0.0, false, Some("player travado".to_owned())),
+        };
+        let cy = card.bottom() - 44.0;
+        let pp = Rect::from_min_size(pos2(card.left() + 16.0, cy - 16.0), vec2(32.0, 32.0));
+        if icon_button(
+            ui,
+            p,
+            pp,
+            ui.scope_id().with("player-pause"),
+            if paused { Icon::Play } else { Icon::Pause },
+            FOREGROUND,
+            true,
+            if paused { "Reproduzir" } else { "Pausar" },
+        )
+        .clicked()
+        {
+            if let Ok(pl) = player.lock() {
+                pl.toggle_pause();
+            }
+        }
+        let time = format!("{} / {}", mmss(pos), mmss(dur));
+        text(p, pos2(card.left() + 60.0, cy - 9.0), &time, font(12.0, 500), MUTED);
+        let slider = Rect::from_min_size(pos2(card.left() + 170.0, cy - 12.0), vec2((card.width() - 250.0).max(80.0), 24.0));
+        let mut value = pos as f32;
+        let resp = ui.put(
+            slider,
+            egui::Slider::new(&mut value, 0.0..=dur.max(1.0) as f32).show_value(false),
+        );
+        if resp.changed() {
+            if let Ok(pl) = player.lock() {
+                pl.seek(value as f64);
+            }
+        }
+        if let Some(e) = err {
+            text(p, pos2(card.left() + 170.0, card.bottom() - 28.0), &truncate(&e, 80), font(11.0, 400), DESTRUCTIVE);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
 
     fn transfer_panel(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
@@ -1925,6 +2064,17 @@ fn demo_listing() -> DirectoryListing {
             entry("OSTs", "2026-07-21T10:00:00"),
         ],
     }
+}
+
+fn remote_url(path: &str) -> String {
+    let mut url = url::Url::parse("https://nuvem.anitsu.moe/api/download").expect("URL fixa");
+    url.query_pairs_mut().append_pair("path", path);
+    url.to_string()
+}
+
+fn mmss(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
 }
 
 fn join_path(base: &str, name: &str) -> String {

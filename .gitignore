@@ -6,6 +6,7 @@ desktopApp/target/
 *.exe
 *.7z
 desktopApp/AniGUI-rust.exe
+desktopApp/vendor/
 
 # Artefatos legados e evidências não redistribuídas neste repositório
 /AniGUI.exe
@@ -25,3 +26,4 @@ desktopApp/AniGUI-rust.exe
 # Screenshots com dados de sessão
 desktopApp/ui-live-profile.png
 desktopApp/canvas-*.png
+desktopApp/player-*.png

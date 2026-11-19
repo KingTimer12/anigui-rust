@@ -27,6 +27,7 @@ pub enum Icon {
     X,
     Check,
     Pause,
+    Play,
 }
 
 pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
@@ -156,6 +157,11 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
         Icon::Pause => {
             line(&[map(9.0, 5.0), map(9.0, 19.0)]);
             line(&[map(15.0, 5.0), map(15.0, 19.0)]);
+        }
+        Icon::Play => {
+            line(&[map(6.0, 3.0), map(20.0, 12.0)]);
+            line(&[map(20.0, 12.0), map(6.0, 21.0)]);
+            line(&[map(6.0, 21.0), map(6.0, 3.0)]);
         }
     }
 }

@@ -1,0 +1,463 @@
+//! Player embutido via libmpv (render API OpenGL) e um PaintCallback do egui.
+//! O render context só pode ser criado com GL corrente; por isso é inicializado
+//! no primeiro frame do callback.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use eframe::egui;
+use eframe::glow;
+use eframe::glow::HasContext;
+
+type Handle = *mut c_void;
+type RenderCtx = *mut c_void;
+
+#[repr(C)]
+struct RenderParam {
+    kind: c_int,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct OpenglInit {
+    get_proc_address: Option<extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
+    get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct OpenglFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+const PARAM_API_TYPE: c_int = 1;
+const PARAM_OPENGL_INIT: c_int = 2;
+const PARAM_OPENGL_FBO: c_int = 3;
+const PARAM_FLIP_Y: c_int = 4;
+const PARAM_BLOCK_FOR_TARGET: c_int = 12;
+const FORMAT_DOUBLE: c_int = 5;
+
+struct Api {
+    create: unsafe extern "C" fn() -> Handle,
+    init: unsafe extern "C" fn(Handle) -> c_int,
+    set_option: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
+    get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
+    render_create: unsafe extern "C" fn(*mut RenderCtx, Handle, *mut RenderParam) -> c_int,
+    render: unsafe extern "C" fn(RenderCtx, *mut RenderParam) -> c_int,
+    render_set_update: unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void),
+}
+
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+fn api() -> Result<&'static Api, String> {
+    API.get_or_init(|| unsafe { load() }).as_ref().map_err(Clone::clone)
+}
+
+unsafe fn load() -> Result<Api, String> {
+    let path = std::env::var("ANIGUI_LIBMPV").unwrap_or_else(|_| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("libmpv-2.dll")))
+            .filter(|p| p.exists());
+        exe_dir
+            .or_else(|| {
+                let vendor = std::path::Path::new("desktopApp/vendor/libmpv-2.dll");
+                vendor.exists().then(|| vendor.to_path_buf())
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("libmpv-2.dll"))
+            .display()
+            .to_string()
+    });
+    let lib: &'static libloading::Library =
+        Box::leak(Box::new(unsafe { libloading::Library::new(&path) }.map_err(|e| {
+            format!("libmpv não encontrado em {path}: {e}")
+        })?));
+    let get = |name: &str| -> Result<*const c_void, String> {
+        unsafe {
+            lib.get::<*const c_void>(name.as_bytes())
+                .map(|s| *s)
+                .map_err(|e| format!("símbolo {name}: {e}"))
+        }
+    };
+    macro_rules! f {
+        ($name:literal, $ty:ty) => {{
+            let ptr = get($name)?;
+            unsafe { std::mem::transmute::<*const c_void, $ty>(ptr) }
+        }};
+    }
+    Ok(Api {
+        create: f!("mpv_create", unsafe extern "C" fn() -> Handle),
+        init: f!("mpv_initialize", unsafe extern "C" fn(Handle) -> c_int),
+        set_option: f!("mpv_set_option_string", unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int),
+        command: f!("mpv_command", unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int),
+        get_property: f!("mpv_get_property", unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int),
+        render_create: f!("mpv_render_context_create", unsafe extern "C" fn(*mut RenderCtx, Handle, *mut RenderParam) -> c_int),
+        render: f!("mpv_render_context_render", unsafe extern "C" fn(RenderCtx, *mut RenderParam) -> c_int),
+        render_set_update: f!("mpv_render_context_set_update_callback", unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void)),
+    })
+}
+
+pub struct Player {
+    api: &'static Api,
+    handle: Handle,
+    render_ctx: RenderCtx,
+    url: String,
+    started: bool,
+    repaint: Box<egui::Context>,
+    target: Option<Target>,
+    quad: Option<Quad>,
+    pub error: Option<String>,
+}
+
+struct Target {
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    w: i32,
+    h: i32,
+}
+
+struct Quad {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    _vbo: glow::Buffer,
+    tex_uniform: Option<glow::UniformLocation>,
+}
+
+unsafe impl Send for Player {}
+
+impl Player {
+    pub fn new(ctx: egui::Context, url: String, cookie: Option<String>) -> Result<Self, String> {
+        let api = api()?;
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            return Err("mpv_create falhou".to_owned());
+        }
+        let mut options: Vec<(&str, String)> = vec![
+            ("vo", "libmpv".to_owned()),
+            ("hwdec", "auto-safe".to_owned()),
+            ("cache", "yes".to_owned()),
+            ("keep-open", "no".to_owned()),
+            ("audio-display", "no".to_owned()),
+        ];
+        if let Some(cookie) = cookie.as_deref() {
+            options.push(("http-header-fields", format!("Cookie: {cookie}")));
+        }
+        for (key, value) in &options {
+            let k = CString::new(*key).unwrap();
+            let v = CString::new(value.as_str()).unwrap();
+            unsafe { (api.set_option)(handle, k.as_ptr(), v.as_ptr()) };
+        }
+        if unsafe { (api.init)(handle) } != 0 {
+            return Err("mpv_initialize falhou".to_owned());
+        }
+        Ok(Self {
+            api,
+            handle,
+            render_ctx: std::ptr::null_mut(),
+            url,
+            started: false,
+            repaint: Box::new(ctx),
+            target: None,
+            quad: None,
+            error: None,
+        })
+    }
+
+    pub fn render(&mut self, gl: &glow::Context, info: egui::PaintCallbackInfo) {
+        if self.render_ctx.is_null() {
+            let mut init = OpenglInit {
+                get_proc_address: Some(proc_address),
+                get_proc_address_ctx: gl as *const glow::Context as *mut c_void,
+            };
+            let mut params = [
+                RenderParam { kind: PARAM_API_TYPE, data: b"opengl\0".as_ptr() as *mut c_void },
+                RenderParam {
+                    kind: PARAM_OPENGL_INIT,
+                    data: (&mut init as *mut OpenglInit) as *mut c_void,
+                },
+                RenderParam { kind: 0, data: std::ptr::null_mut() },
+            ];
+            let mut rc: RenderCtx = std::ptr::null_mut();
+            let code = unsafe { (self.api.render_create)(&mut rc, self.handle, params.as_mut_ptr()) };
+            if code != 0 || rc.is_null() {
+                self.error = Some(format!("render_context_create falhou ({code})"));
+                return;
+            }
+            self.render_ctx = rc;
+            unsafe {
+                (self.api.render_set_update)(
+                    rc,
+                    Some(update_repaint),
+                    (&*self.repaint as *const egui::Context) as *mut c_void,
+                );
+            }
+        }
+
+        if !self.started {
+            self.started = true;
+            self.command(&["loadfile", &self.url, "replace"]);
+        }
+
+        let px = info.viewport_in_pixels();
+        let (w, h) = (px.width_px.max(1), px.height_px.max(1));
+
+        if self.target.as_ref().map(|t| (t.w, t.h)) != Some((w, h)) {
+            if let Some(old) = self.target.take() {
+                unsafe {
+                    gl.delete_framebuffer(old.fbo);
+                    gl.delete_texture(old.tex);
+                }
+            }
+            match unsafe { make_target(gl, w, h) } {
+                Some(t) => self.target = Some(t),
+                None => {
+                    self.error = Some("falha ao criar FBO do player".to_owned());
+                    return;
+                }
+            }
+        }
+
+        if self.quad.is_none() {
+            match unsafe { make_quad(gl) } {
+                Some(q) => self.quad = Some(q),
+                None => {
+                    self.error = Some("falha ao criar shader do player".to_owned());
+                    return;
+                }
+            }
+        }
+
+        let target = self.target.as_ref().unwrap();
+        let quad = self.quad.as_ref().unwrap();
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+            gl.viewport(0, 0, w, h);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+
+            let mut fbo = OpenglFbo { fbo: target.fbo.0.get() as c_int, w, h, internal_format: 0 };
+            let flip: c_int = 0;
+            let block: c_int = 0;
+            let mut params = [
+                RenderParam { kind: PARAM_OPENGL_FBO, data: (&mut fbo as *mut OpenglFbo) as *mut c_void },
+                RenderParam { kind: PARAM_FLIP_Y, data: (&flip as *const c_int) as *mut c_void },
+                RenderParam { kind: PARAM_BLOCK_FOR_TARGET, data: (&block as *const c_int) as *mut c_void },
+                RenderParam { kind: 0, data: std::ptr::null_mut() },
+            ];
+            (self.api.render)(self.render_ctx, params.as_mut_ptr());
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(px.left_px, px.from_bottom_px, px.width_px, px.height_px);
+
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(quad.program));
+            gl.bind_vertex_array(Some(quad.vao));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(target.tex));
+            if let Some(loc) = quad.tex_uniform {
+                gl.uniform_1_i32(Some(&loc), 0);
+            }
+            gl.draw_arrays(glow::TRIANGLE_FAN, 0, 4);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.enable(glow::BLEND);
+        }
+    }
+
+    fn command(&self, args: &[&str]) {
+        let mut owned: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter_mut().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe { (self.api.command)(self.handle, ptrs.as_mut_ptr()) };
+    }
+
+    fn get_double(&self, name: &str) -> Option<f64> {
+        let key = CString::new(name).ok()?;
+        let mut value = 0f64;
+        let code = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                key.as_ptr(),
+                FORMAT_DOUBLE,
+                (&mut value as *mut f64) as *mut c_void,
+            )
+        };
+        (code == 0).then_some(value)
+    }
+
+    pub fn time_pos(&self) -> f64 {
+        self.get_double("time-pos").unwrap_or(0.0)
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.get_double("duration").unwrap_or(0.0)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.get_double("pause").unwrap_or(0.0) != 0.0
+    }
+
+    pub fn toggle_pause(&self) {
+        self.command(&["cycle", "pause"]);
+    }
+
+    pub fn seek(&self, seconds: f64) {
+        let v = format!("{seconds:.3}");
+        self.command(&["seek", &v, "absolute"]);
+    }
+
+    pub fn stop(&self) {
+        self.command(&["stop"]);
+    }
+}
+
+unsafe fn make_target(gl: &glow::Context, w: i32, h: i32) -> Option<Target> {
+    unsafe {
+        let tex = gl.create_texture().ok()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w,
+            h,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
+        let fbo = gl.create_framebuffer().ok()?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+        let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if !ok {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            return None;
+        }
+        Some(Target { fbo, tex, w, h })
+    }
+}
+
+unsafe fn make_quad(gl: &glow::Context) -> Option<Quad> {
+    unsafe {
+        let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
+        gl.shader_source(
+            vs,
+            "#version 330 core\nlayout(location=0) in vec2 a_pos; layout(location=1) in vec2 a_uv; out vec2 v_uv; void main(){ v_uv=a_uv; gl_Position=vec4(a_pos,0.0,1.0); }",
+        );
+        gl.compile_shader(vs);
+        if !gl.get_shader_compile_status(vs) {
+            return None;
+        }
+        let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+        gl.shader_source(
+            fs,
+            "#version 330 core\nin vec2 v_uv; uniform sampler2D tex; out vec4 color; void main(){ color=texture(tex, v_uv); }",
+        );
+        gl.compile_shader(fs);
+        if !gl.get_shader_compile_status(fs) {
+            return None;
+        }
+        let program = gl.create_program().ok()?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            return None;
+        }
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+
+        let verts: [f32; 16] = [
+            -1.0, -1.0, 0.0, 1.0, //
+            1.0, -1.0, 1.0, 1.0, //
+            1.0, 1.0, 1.0, 0.0, //
+            -1.0, 1.0, 0.0, 0.0, //
+        ];
+        let vbo = gl.create_buffer().ok()?;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(&verts)),
+            glow::STATIC_DRAW,
+        );
+        let vao = gl.create_vertex_array().ok()?;
+        gl.bind_vertex_array(Some(vao));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 16, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 16, 8);
+        gl.bind_vertex_array(None);
+
+        let tex_uniform = gl.get_uniform_location(program, "tex");
+        Some(Quad { program, vao, _vbo: vbo, tex_uniform })
+    }
+}
+
+extern "C" fn proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let name = match unsafe { CStr::from_ptr(name) }.to_str() {
+        Ok(n) => n,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    resolve_gl(name)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_gl(name: &str) -> *mut c_void {
+    use std::sync::OnceLock;
+    static OPENGL32: OnceLock<Option<libloading::Library>> = OnceLock::new();
+    let lib = OPENGL32.get_or_init(|| unsafe { libloading::Library::new("opengl32.dll").ok() });
+
+    #[link(name = "opengl32")]
+    unsafe extern "system" {
+        fn wglGetProcAddress(name: *const u8) -> *mut c_void;
+    }
+
+    let cname = format!("{name}\0");
+    let p = unsafe { wglGetProcAddress(cname.as_ptr()) };
+    let bogus = [1usize, 2, 3, usize::MAX];
+    if !p.is_null() && !bogus.contains(&(p as usize)) {
+        return p;
+    }
+    if let Some(lib) = lib {
+        if let Ok(sym) = unsafe { lib.get::<*mut c_void>(name.as_bytes()) } {
+            return *sym;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_gl(_name: &str) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+extern "C" fn update_repaint(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let ctx = unsafe { &*(ctx as *const egui::Context) };
+        ctx.request_repaint();
+    }
+}
+
+/// Açúcar para a UI: mantém o player compartilhado com o PaintCallback.
+pub type SharedPlayer = Arc<Mutex<Player>>;

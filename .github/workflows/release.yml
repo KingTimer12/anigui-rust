@@ -18,12 +18,25 @@ jobs:
           workspaces: desktopApp
       - name: Build
         run: cargo build --release --manifest-path desktopApp/Cargo.toml
-      - name: Stage binary
+      - name: Fetch libmpv (LGPL)
         shell: pwsh
-        run: Copy-Item desktopApp\target\release\anigui-desktop.exe AniGUI-rust.exe
+        run: |
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-19-b7339522cd/mpv-dev-lgpl-x86_64-20261119-git-b7339522cd.7z"
+          Invoke-WebRequest -Uri $url -OutFile mpv.7z
+          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash
+          if ($hash -ne "C48D6D4C689669DE054A8C1BE9B795D951AA14E45CB0330B1C9146E541CED5E8") {
+            throw "hash do libmpv não confere: $hash"
+          }
+          7z x mpv.7z -ompv -y | Out-Null
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item desktopApp\target\release\anigui-desktop.exe AniGUI-rust.exe
+          Copy-Item mpv\libmpv-2.dll libmpv-2.dll
+          Compress-Archive -Path AniGUI-rust.exe,libmpv-2.dll,THIRD-PARTY.md -DestinationPath AniGUI-rust-windows-x64.zip -Force
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          files: AniGUI-rust.exe
+          files: AniGUI-rust-windows-x64.zip
           fail_on_unmatched_files: true
           generate_release_notes: true
