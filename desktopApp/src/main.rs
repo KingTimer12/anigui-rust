@@ -1,5 +1,5 @@
 //! AniGUI desktop: layout legado (painéis, sidebar de árvore, favoritos, transferências e modais)
-//! com a linguagem visual do Anitsu Cloud medida em DESIGN.md (verificação ao vivo 19/11/2026).
+//! e a mesma linguagem visual em toda a interface.
 
 mod anitsu;
 mod auth;

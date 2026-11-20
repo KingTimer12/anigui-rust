@@ -1,5 +1,4 @@
-//! Tokens medidos em DESIGN.md (verificação ao vivo 19/11/2026).
-//! Paleta trocável em runtime: os nomes viram funções porque o tema muda com a sessão.
+//! Paleta da interface. Trocável em runtime: os nomes viram funções porque o tema muda com a sessão.
 
 #![allow(non_snake_case)]
 

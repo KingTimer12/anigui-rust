@@ -1,5 +1,4 @@
 //! Cliente somente leitura da nuvem Anitsu. Sem log de Cookie.
-//! Contratos e fixtures em `contratos/`; comportamento observado em API-ANITSU.md.
 
 #![allow(dead_code)] // ligado à UI no próximo passo (sessão + listagem)
 
@@ -478,20 +477,22 @@ pub fn parse_content_range_start(value: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn fixture(name: &str) -> &'static str {
-        match name {
-            "files" => include_str!("../../contratos/anitsu/fixtures/files-subdir.json"),
-            "search" => include_str!("../../contratos/anitsu/fixtures/search-naruto.json"),
-            "errors" => include_str!("../../contratos/anitsu/fixtures/errors.json"),
-            _ => unreachable!(),
-        }
-    }
-
     #[test]
-    fn parses_listing_fixture() {
-        let listing: DirectoryListing = serde_json::from_str(fixture("files")).unwrap();
-        assert_eq!(listing.path, "AniGUI (Downloader Oficial)");
-        assert_eq!(listing.parent.as_deref(), Some(""));
+    fn parses_listing() {
+        let listing: DirectoryListing = serde_json::from_str(
+            r#"{
+              "path": "Animes/Letra N/Naruto",
+              "parent": "Animes",
+              "files": [
+                {"name": "Naruto - 01.mkv", "is_directory": false, "size": 52921308,
+                 "modified": "2026-10-12T12:57:38", "extension": ".mkv"},
+                {"name": "Instruções AniGUI.mp4", "is_directory": false, "size": 40381334,
+                 "modified": "2026-10-03T20:09:42", "extension": ".mp4"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(listing.parent.as_deref(), Some("Animes"));
         assert_eq!(listing.files.len(), 2);
         assert_eq!(listing.files[0].size, 52_921_308);
         assert_eq!(listing.files[0].modified, "2026-10-12T12:57:38");
@@ -500,25 +501,35 @@ mod tests {
     }
 
     #[test]
-    fn parses_search_fixture_and_preserves_trailing_space() {
-        let search: SearchResponse = serde_json::from_str(fixture("search")).unwrap();
-        assert_eq!(search.query, "Naruto");
-        assert_eq!(search.results.len(), 6);
-        assert_eq!(search.results[3].kind, "manga");
-        assert!(search.results[4].name.ends_with(' '));
-        assert_eq!(search.results[4].path, "Animes/Letra N/Narue no Sekai ");
+    fn parses_search_and_preserves_trailing_space() {
+        let search: SearchResponse = serde_json::from_str(
+            r#"{
+              "query": "Naruto",
+              "results": [
+                {"name": "Naruto", "path": "Animes/Letra N/Naruto", "kind": "anime"},
+                {"name": "Narue no Sekai ", "path": "Animes/Letra N/Narue no Sekai ", "kind": "anime"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(search.results.len(), 2);
+        assert!(search.results[1].name.ends_with(' '));
+        assert_eq!(search.results[1].path, "Animes/Letra N/Narue no Sekai ");
     }
 
     #[test]
     fn parses_error_details() {
-        let errors: serde_json::Value = serde_json::from_str(fixture("errors")).unwrap();
-        let cases = errors["cases"].as_array().unwrap();
-        let unauth = serde_json::from_value::<ErrorDetail>(cases[0]["body"].clone()).unwrap();
+        let unauth: ErrorDetail =
+            serde_json::from_str(r#"{"detail": "Not authenticated. Please log in."}"#).unwrap();
         match unauth {
             ErrorDetail::Text { detail } => assert_eq!(detail, "Not authenticated. Please log in."),
             _ => panic!("esperava detail string"),
         }
-        let validation = serde_json::from_value::<ErrorDetail>(cases[4]["body"].clone()).unwrap();
+        let validation: ErrorDetail = serde_json::from_str(
+            r#"{"detail": [{"type": "missing", "loc": ["query", "path"],
+                            "msg": "Field required", "input": null}]}"#,
+        )
+        .unwrap();
         match validation {
             ErrorDetail::Validation { detail } => {
                 assert_eq!(detail[0].kind, "missing");

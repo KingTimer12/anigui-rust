@@ -23,8 +23,7 @@ desktopApp/vendor/
 /design-md/
 /tools/
 
-# Screenshots com dados de sessão
-desktopApp/ui-live-profile.png
-desktopApp/canvas-*.png
-desktopApp/player-*.png
+# Capturas de trabalho e DLL do player (baixada à parte)
+/*.png
+desktopApp/*.png
 *.dll
