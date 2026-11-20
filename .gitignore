@@ -23,6 +23,16 @@ desktopApp/vendor/
 /design-md/
 /tools/
 
+# Documentação e contratos internos (somente na máquina, fora do repositório)
+/ANALISE-ANIGUI.md
+/API-ANITSU.md
+/DESIGN.md
+/PLANO-ANDROID.md
+/PLANO-DESKTOP.md
+/contratos/
+/desktopApp/README.md
+/desktopApp/PROMPT-GEMINI-FRONTEND.md
+
 # Capturas de trabalho e DLL do player (baixada à parte)
 /*.png
 desktopApp/*.png
