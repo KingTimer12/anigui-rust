@@ -40,7 +40,7 @@ cargo run --manifest-path desktopApp/Cargo.toml
 
 ### Player embutido
 
-O player precisa do `libmpv-2.dll` (build LGPL) na mesma pasta do executável. O zip da [release](../../releases/latest) já traz os dois juntos; quem compila do código baixa o dll no [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) e copia para `desktopApp\target\release\`.
+O player precisa do `libmpv-2.dll` (build LGPL) na mesma pasta do executável. O zip da [release](https://github.com/SouBryan/anigui-rust/releases/latest) já traz os dois juntos; quem compila do código baixa o dll no [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) e copia para `desktopApp\target\release\`.
 
 Sem o dll o app abre, mas só os players externos funcionam.
 
