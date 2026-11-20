@@ -32,7 +32,7 @@ cd anigui-rust
 cargo build --release --manifest-path desktopApp/Cargo.toml
 ```
 
-O executável sai em `desktopApp\target\release\anigui-desktop.exe`. Para testar sem compilar tudo:
+O executável sai em `desktopApp\target\release\anigui-desktop.exe`. Para rodar direto pelo Cargo:
 
 ```powershell
 cargo run --manifest-path desktopApp/Cargo.toml
@@ -67,3 +67,5 @@ Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` (preferências, fila de downloads
 Fontes, ícones e libmpv estão listados em [THIRD-PARTY.md](THIRD-PARTY.md). Os créditos do app ficam no menu do perfil, em **Sobre**.
 
 Anitsu, Anitsu Cloud e o acervo pertencem aos seus autores. Este projeto não redistribui conteúdo.
+
+Mais capturas: [lista](docs/lista.png), [configurações](docs/configuracoes.png), [sobre](docs/sobre.png).
