@@ -9,6 +9,7 @@ Projeto independente e não oficial, sem vínculo com o Anitsu ou o Discord.
 ## O que tem
 
 - **Acervo**: navegação por pastas, grade ou lista, favoritos e contador de pastas/arquivos.
+- **Playlists**: junte episódios de animes diferentes numa mesma fila e assista intercalado, sem cansar de uma série só. Na tela de pastas, "Adicionar pasta" manda todos os vídeos da pasta atual; com arquivos selecionados, "Adicionar à playlist" manda só eles; a playlist toca em ordem ou aleatória, com botão de anterior/próximo no player.
 - **Catálogo**: capas, ano, episódios e nota, com filtro A–Z e cards que abrem direto a pasta certa.
 - **Busca local**: tolera acento e pontuação, então `re:zero` acha `Re-Zero kara Hajimeru Isekai Seikatsu`.
 - **Downloads**: pausa e retomada por arquivo, downloads simultâneos e fila que continua depois de fechar o app.
@@ -60,7 +61,7 @@ Clique em **Entrar com Discord** e autorize a conta que você já usa no Anitsu.
 | M | mudo |
 | Esc | sai da tela cheia |
 
-Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` (preferências, fila de downloads e cache do catálogo).
+Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` (preferências, fila de downloads, playlists e cache do catálogo).
 
 ## Licenças e créditos
 

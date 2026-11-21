@@ -341,6 +341,11 @@ impl Player {
         self.get_flag("pause").unwrap_or(false)
     }
 
+    /// Verdadeiro quando o mpv chegou ao fim do arquivo atual.
+    pub fn eof(&self) -> bool {
+        self.get_flag("eof-reached").unwrap_or(false)
+    }
+
     pub fn set_pause(&self, paused: bool) {
         self.command(&["set", "pause", if paused { "yes" } else { "no" }]);
     }

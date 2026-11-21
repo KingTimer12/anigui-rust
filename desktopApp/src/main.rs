@@ -7,6 +7,7 @@ mod catalog;
 mod external;
 mod icons;
 mod player;
+mod playlist;
 mod settings;
 mod theme;
 mod vault;
@@ -122,6 +123,16 @@ struct App {
     selected: BTreeSet<String>,
     favorites: Vec<String>,
     favorites_open: bool,
+    playlists: playlist::Store,
+    active_playlist: Option<u64>,
+    /// Destino dos botões de adicionar; é o último escolhido no menu.
+    pl_target: Option<u64>,
+    pl_picker: bool,
+    pl_picker_anchor: Option<Rect>,
+    pl_pending: Vec<playlist::Item>,
+    queue: Vec<playlist::Item>,
+    queue_pos: usize,
+    queue_eof_handled: bool,
     modal: Option<Modal>,
     profile_menu: bool,
     profile_anchor: Option<Rect>,
@@ -187,6 +198,15 @@ impl App {
             // Favoritos em memória (sem persistência ainda); no modo demo inicia com "Animes".
             favorites: if demo { vec!["Animes".to_owned()] } else { Vec::new() },
             favorites_open: true,
+            playlists: playlist::load(),
+            active_playlist: None,
+            pl_target: None,
+            pl_picker: false,
+            pl_picker_anchor: None,
+            pl_pending: Vec::new(),
+            queue: Vec::new(),
+            queue_pos: 0,
+            queue_eof_handled: false,
             modal: None,
             profile_menu: false,
             profile_anchor: None,
@@ -429,6 +449,7 @@ impl App {
             return;
         }
         self.search_page = true;
+        self.active_playlist = None;
         self.scroll = 0.0;
         if self.catalog.is_some() {
             self.search_hits = self.search_hits_now();
@@ -493,6 +514,7 @@ impl App {
         self.catalog_mode = !self.catalog_mode;
         self.settings.catalog = self.catalog_mode;
         self.search_page = false;
+        self.active_playlist = None;
         self.scroll = 0.0;
         let _ = settings::save(&self.settings);
         if self.catalog_mode {
@@ -574,6 +596,13 @@ impl App {
     }
 
     fn open_player(&mut self, ctx: &egui::Context, remote: String, title: String) {
+        self.queue.clear();
+        self.queue_pos = 0;
+        self.open_remote(ctx, remote, title);
+    }
+
+    /// Abre um episódio sem mexer na fila: usado pela própria fila.
+    fn open_remote(&mut self, ctx: &egui::Context, remote: String, title: String) {
         if self.external_play(None, Some(&remote), &title) {
             return;
         }
@@ -582,6 +611,97 @@ impl App {
             .as_ref()
             .and_then(|s| auth::cookie_from_session(s).ok());
         self.open_player_url(ctx, remote_url(&remote), title, cookie);
+    }
+
+    fn save_playlists(&mut self) {
+        if let Err(e) = playlist::save(&self.playlists) {
+            eprintln!("playlist: {e}");
+        }
+    }
+
+    fn open_playlist(&mut self, id: u64) {
+        if self.playlists.get(id).is_none() {
+            return;
+        }
+        self.active_playlist = Some(id);
+        self.pl_target = Some(id);
+        self.catalog_mode = false;
+        self.search_page = false;
+        self.pl_picker = false;
+        self.scroll = 0.0;
+    }
+
+    /// Destino dos botões de adicionar: playlist escolhida, a única existente ou o menu.
+    fn add_to_playlist(&mut self, items: Vec<playlist::Item>) {
+        if items.is_empty() {
+            return;
+        }
+        if self.pl_target.and_then(|id| self.playlists.get(id)).is_none() && self.playlists.playlists.len() == 1 {
+            self.pl_target = Some(self.playlists.playlists[0].id);
+        }
+        if let Some(id) = self.pl_target {
+            if self.playlists.add(id, items) > 0 {
+                self.save_playlists();
+            }
+            return;
+        }
+        self.pl_pending = items;
+        self.pl_picker = true;
+    }
+
+    fn play_playlist(&mut self, ctx: &egui::Context, id: u64, start: usize, shuffle: bool) {
+        let Some(pl) = self.playlists.get(id).cloned() else { return };
+        if pl.items.is_empty() {
+            return;
+        }
+        let start = start.min(pl.items.len() - 1);
+        if shuffle {
+            let chosen = pl.items[start].clone();
+            let rest: Vec<playlist::Item> = pl.items.iter().filter(|i| i.path != chosen.path).cloned().collect();
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(7);
+            let mut order = playlist::shuffled(&rest, seed);
+            order.insert(0, chosen);
+            self.queue = order;
+            self.queue_pos = 0;
+        } else {
+            self.queue = pl.items;
+            self.queue_pos = start;
+        }
+        self.play_queue_current(ctx);
+    }
+
+    fn play_queue_current(&mut self, ctx: &egui::Context) {
+        let Some(item) = self.queue.get(self.queue_pos).cloned() else { return };
+        self.queue_eof_handled = false;
+        self.open_remote(ctx, item.path, item.name);
+    }
+
+    fn queue_step(&mut self, ctx: &egui::Context, delta: isize) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let next = (self.queue_pos as isize + delta).clamp(0, self.queue.len() as isize - 1) as usize;
+        if next == self.queue_pos {
+            return;
+        }
+        self.queue_pos = next;
+        self.play_queue_current(ctx);
+    }
+
+    /// Avança a fila quando o mpv termina o arquivo atual.
+    fn poll_queue_end(&mut self, ctx: &egui::Context) {
+        if self.queue_eof_handled || self.queue_pos + 1 >= self.queue.len() {
+            return;
+        }
+        let Some(player) = self.player.clone() else { return };
+        let ended = player.lock().map(|p| p.eof()).unwrap_or(false);
+        if ended {
+            self.queue_eof_handled = true;
+            self.queue_step(ctx, 1);
+        }
     }
 
     /// Se a preferência for MPV/VLC externo, abre por lá e devolve `true`.
@@ -672,6 +792,7 @@ impl App {
     }
 
     fn go(&mut self, ctx: &egui::Context, path: String) {
+        self.active_playlist = None;
         self.go_internal(ctx, path, true);
     }
 
@@ -971,6 +1092,7 @@ impl App {
             self.search_popover(ui, p, anchor);
         }
         self.profile_menu_ui(ui, p);
+        self.playlist_picker_ui(ui, p);
     }
 
     /// Menu da conta (Configurações, Sobre, Sair), no estilo do legado.
@@ -1152,66 +1274,75 @@ impl App {
 
         rx -= 12.0;
 
-        // Catálogo: troca a navegação por pastas pela visão de catálogo.
-        rx -= 96.0;
-        let cat_btn = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(92.0, 32.0));
-        let cat_resp = ui
-            .interact(cat_btn, ui.scope_id().with("btn-catalog"), Sense::click())
-            .on_hover_text("Modo catálogo");
-        if self.catalog_mode {
-            p.rect_filled(cat_btn, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
-            p.rect_stroke(cat_btn, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY_THIRTY()), StrokeKind::Inside);
-        } else if cat_resp.hovered() {
-            p.rect_filled(cat_btn, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
-        }
-        draw_focus_ring(p, cat_btn, RADIUS_CONTROL, cat_resp.has_focus());
-        let clabel = "Catálogo";
-        let cw = text_width_p(p, clabel, font(12.0, 600));
-        text(p, pos2(cat_btn.center().x - cw / 2.0, cy - 8.0), clabel, font(12.0, 600), if self.catalog_mode { PRIMARY() } else { FOREGROUND() });
-        if cat_resp.clicked() {
-            self.toggle_catalog(ui.ctx());
-        }
-        rx -= 12.0;
-
-        // Toggle grade / lista (32x32 dentro de container 76x40).
-        rx -= 76.0;
-        let toggle_box = Rect::from_min_size(pos2(rx, cy - 20.0), vec2(76.0, 40.0));
-        p.rect_filled(toggle_box, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
-        let grid_btn = Rect::from_min_size(toggle_box.min + vec2(4.0, 4.0), vec2(32.0, 32.0));
-        let list_btn = grid_btn.translate(vec2(36.0, 0.0));
-        let locked = self.catalog_mode;
-        let grid_resp = ui
-            .interact(grid_btn, ui.scope_id().with("view-grid"), Sense::click())
-            .on_hover_text(if locked { "Grade travada no modo catálogo" } else { "Modo Grade" });
-        let list_resp = ui
-            .interact(list_btn, ui.scope_id().with("view-list"), Sense::click())
-            .on_hover_text(if locked { "Lista indisponível no modo catálogo" } else { "Modo Lista" });
-        if !locked && grid_resp.clicked() {
-            self.view = View::Grid;
-        }
-        if !locked && list_resp.clicked() {
-            self.view = View::List;
-        }
-        let shown_view = if locked { View::Grid } else { self.view };
-        for (btn_rect, active, icon, resp) in [
-            (grid_btn, shown_view == View::Grid, Icon::Grid, &grid_resp),
-            (list_btn, shown_view == View::List, Icon::List, &list_resp),
-        ] {
-            if active {
-                p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), PRIMARY());
-            } else if resp.hovered() {
-                p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+        // Em playlist o header esconde visão e catálogo: não são ações da playlist.
+        if self.active_playlist.is_none() {
+            // Catálogo: troca a navegação por pastas pela visão de catálogo.
+            rx -= 96.0;
+            let cat_btn = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(92.0, 32.0));
+            let cat_resp = ui
+                .interact(cat_btn, ui.scope_id().with("btn-catalog"), Sense::click())
+                .on_hover_text("Modo catálogo");
+            if self.catalog_mode {
+                p.rect_filled(cat_btn, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
+                p.rect_stroke(cat_btn, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY_THIRTY()), StrokeKind::Inside);
+            } else if cat_resp.hovered() {
+                p.rect_filled(cat_btn, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
             }
-            draw_focus_ring(p, btn_rect, RADIUS_CONTROL, resp.has_focus());
-            icons::draw(
+            draw_focus_ring(p, cat_btn, RADIUS_CONTROL, cat_resp.has_focus());
+            let clabel = "Catálogo";
+            let cw = text_width_p(p, clabel, font(12.0, 600));
+            text(
                 p,
-                Rect::from_center_size(btn_rect.center(), vec2(16.0, 16.0)),
-                icon,
-                if active { WHITE() } else { FOREGROUND() },
-                2.0,
+                pos2(cat_btn.center().x - cw / 2.0, cy - 8.0),
+                clabel,
+                font(12.0, 600),
+                if self.catalog_mode { PRIMARY() } else { FOREGROUND() },
             );
+            if cat_resp.clicked() {
+                self.toggle_catalog(ui.ctx());
+            }
+            rx -= 12.0;
+
+            // Toggle grade / lista (32x32 dentro de container 76x40).
+            rx -= 76.0;
+            let toggle_box = Rect::from_min_size(pos2(rx, cy - 20.0), vec2(76.0, 40.0));
+            p.rect_filled(toggle_box, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
+            let grid_btn = Rect::from_min_size(toggle_box.min + vec2(4.0, 4.0), vec2(32.0, 32.0));
+            let list_btn = grid_btn.translate(vec2(36.0, 0.0));
+            let locked = self.catalog_mode;
+            let grid_resp = ui
+                .interact(grid_btn, ui.scope_id().with("view-grid"), Sense::click())
+                .on_hover_text(if locked { "Grade travada no modo catálogo" } else { "Modo Grade" });
+            let list_resp = ui
+                .interact(list_btn, ui.scope_id().with("view-list"), Sense::click())
+                .on_hover_text(if locked { "Lista indisponível no modo catálogo" } else { "Modo Lista" });
+            if !locked && grid_resp.clicked() {
+                self.view = View::Grid;
+            }
+            if !locked && list_resp.clicked() {
+                self.view = View::List;
+            }
+            let shown_view = if locked { View::Grid } else { self.view };
+            for (btn_rect, active, icon, resp) in [
+                (grid_btn, shown_view == View::Grid, Icon::Grid, &grid_resp),
+                (list_btn, shown_view == View::List, Icon::List, &list_resp),
+            ] {
+                if active {
+                    p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), PRIMARY());
+                } else if resp.hovered() {
+                    p.rect_filled(btn_rect, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                }
+                draw_focus_ring(p, btn_rect, RADIUS_CONTROL, resp.has_focus());
+                icons::draw(
+                    p,
+                    Rect::from_center_size(btn_rect.center(), vec2(16.0, 16.0)),
+                    icon,
+                    if active { WHITE() } else { FOREGROUND() },
+                    2.0,
+                );
+            }
+            rx -= 12.0;
         }
-        rx -= 12.0;
 
         // Busca compacta.
         let search_w = (rx - x - 140.0).clamp(150.0, 250.0);
@@ -1280,11 +1411,12 @@ impl App {
                 pos2(crumb_max_x, rect.bottom()),
             )));
             let cp = &crumb_clip;
-            let root_label = "Acervo";
+            let in_playlist = self.active_playlist.is_some();
+            let root_label = if in_playlist { "Playlists" } else { "Acervo" };
             let root_w = text_width_p(cp, root_label, font(14.0, 500));
             let root_hit = Rect::from_min_size(pos2(x, cy - 16.0), vec2(root_w + 12.0, 32.0));
             let root_resp = ui.interact(root_hit, ui.scope_id().with("crumb-root"), Sense::click());
-            let root_color = if self.path.is_empty() {
+            let root_color = if !in_playlist && self.path.is_empty() {
                 FOREGROUND()
             } else if root_resp.hovered() {
                 PRIMARY()
@@ -1293,13 +1425,24 @@ impl App {
             };
             text(cp, pos2(x + 6.0, cy - 9.0), root_label, font(14.0, 500), root_color);
             draw_focus_ring(cp, root_hit, RADIUS_CONTROL, root_resp.has_focus());
-            if root_resp.clicked() && !self.path.is_empty() {
+            if root_resp.clicked() && (in_playlist || !self.path.is_empty()) {
+                self.active_playlist = None;
                 self.go(ui.ctx(), String::new());
             }
             let mut cx = root_hit.right() + 2.0;
+            if in_playlist {
+                let name = self
+                    .active_playlist
+                    .and_then(|id| self.playlists.get(id))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                text(cp, pos2(cx, cy - 9.0), "/", font(14.0, 400), BORDER());
+                cx += text_width_p(cp, "/", font(14.0, 400)) + 6.0;
+                text(cp, pos2(cx, cy - 9.0), &truncate(&name, 28), font(14.0, 500), FOREGROUND());
+            }
             let mut acc = String::new();
             let mut navigate = None;
-            for seg in self.path.split('/').filter(|s| !s.is_empty()) {
+            for seg in self.path.split('/').filter(|s| !s.is_empty()).filter(|_| !in_playlist) {
                 if !acc.is_empty() {
                     acc.push('/');
                 }
@@ -1408,8 +1551,16 @@ impl App {
             0.0
         };
         let fav_total_h = fav_header_h + fav_list_h;
+        let pl_header_h = 38.0;
+        let pl_list_h = if self.playlists.playlists.is_empty() {
+            40.0
+        } else {
+            (self.playlists.playlists.len().min(5) as f32) * 34.0 + 8.0
+        };
+        let pl_total_h = pl_header_h + pl_list_h;
         let fav_rect = Rect::from_min_size(pos2(rect.left(), rect.bottom() - fav_total_h), vec2(rect.width(), fav_total_h));
-        let tree_rect = Rect::from_min_max(rect.min, pos2(rect.right(), fav_rect.top()));
+        let pl_rect = Rect::from_min_size(pos2(rect.left(), fav_rect.top() - pl_total_h), vec2(rect.width(), pl_total_h));
+        let tree_rect = Rect::from_min_max(rect.min, pos2(rect.right(), pl_rect.top()));
 
         // Árvore provisória: o núcleo ainda não mantém árvore recursiva em cache,
         // então montamos os nós com os segmentos do caminho atual + pastas da listagem corrente.
@@ -1509,6 +1660,75 @@ impl App {
 
             if resp.clicked() && !*active {
                 nav_target = Some(node_path.clone());
+            }
+        }
+
+        // Playlists: criar no "+", abrir no clique.
+        p.hline(pl_rect.left()..=pl_rect.right(), pl_rect.top(), Stroke::new(1.0, BORDER_HALF()));
+        text(p, pos2(pl_rect.left() + 14.0, pl_rect.top() + 12.0), "PLAYLISTS", font(11.0, 600), MUTED());
+        let plus = Rect::from_min_size(pos2(pl_rect.right() - 36.0, pl_rect.top() + 5.0), vec2(28.0, 28.0));
+        let plus_resp = ui.interact(plus, ui.scope_id().with("pl-new"), Sense::click()).on_hover_text("Nova playlist");
+        icons::draw(
+            p,
+            Rect::from_center_size(plus.center(), vec2(14.0, 14.0)),
+            Icon::Plus,
+            if plus_resp.hovered() { PRIMARY() } else { MUTED() },
+            2.0,
+        );
+        if plus_resp.clicked() {
+            let id = self.playlists.create("");
+            let _ = playlist::save(&self.playlists);
+            self.open_playlist(id);
+        }
+
+        if self.playlists.playlists.is_empty() {
+            text(
+                p,
+                pos2(pl_rect.left() + 14.0, pl_rect.top() + 48.0),
+                "Nenhuma playlist ainda",
+                font(12.0, 400),
+                MUTED(),
+            );
+        } else {
+            let mut open = None;
+            for (i, pl) in self.playlists.playlists.iter().take(5).enumerate() {
+                let row = Rect::from_min_size(
+                    pos2(pl_rect.left() + 8.0, pl_rect.top() + 38.0 + i as f32 * 34.0),
+                    vec2(pl_rect.width() - 16.0, 32.0),
+                );
+                let resp = ui.interact(row, ui.scope_id().with(("pl-item", i)), Sense::click());
+                let active = self.active_playlist == Some(pl.id);
+                if active {
+                    p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
+                    p.rect_stroke(
+                        row,
+                        CornerRadius::same(RADIUS_CONTROL),
+                        Stroke::new(1.0, PRIMARY_THIRTY()),
+                        StrokeKind::Inside,
+                    );
+                } else if resp.hovered() {
+                    p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+                }
+                icons::draw(
+                    p,
+                    Rect::from_center_size(pos2(row.left() + 17.0, row.center().y), vec2(14.0, 14.0)),
+                    Icon::List,
+                    if active { PRIMARY() } else { MUTED() },
+                    2.0,
+                );
+                text(
+                    p,
+                    pos2(row.left() + 36.0, row.center().y - 8.0),
+                    &truncate(&pl.name, 24),
+                    font(13.0, if active { 600 } else { 500 }),
+                    if active { FOREGROUND() } else { MUTED() },
+                );
+                if resp.clicked() {
+                    open = Some(pl.id);
+                }
+            }
+            if let Some(id) = open {
+                self.open_playlist(id);
             }
         }
 
@@ -1680,6 +1900,11 @@ impl App {
             _ => {}
         }
 
+        if self.active_playlist.is_some() {
+            self.playlist_view(ui, p, inner);
+            self.explorer_scrollbar(ui, p, inner);
+            return;
+        }
         if self.search_page {
             self.search_results(ui, p, inner);
             self.explorer_scrollbar(ui, p, inner);
@@ -1711,6 +1936,235 @@ impl App {
             self.listing = Some(listing);
         }
         self.explorer_scrollbar(ui, p, inner);
+    }
+
+    fn playlist_view(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
+        let Some(id) = self.active_playlist else { return };
+        let Some(pl) = self.playlists.get(id).cloned() else {
+            self.active_playlist = None;
+            return;
+        };
+
+        let header = 152.0;
+        let head_offset = header + 20.0;
+        let height = head_offset + 26.0 + pl.items.len() as f32 * 56.0 + 8.0;
+        self.content_h = height;
+        self.handle_scroll(ui, rect, (height - rect.height()).max(0.0));
+        let outer = Rect::from_min_size(pos2(rect.left(), rect.top() - self.scroll), vec2(rect.width(), height));
+
+        // Capa: pasta do primeiro episódio que exista no catálogo.
+        let entry = self.catalog.as_ref().and_then(|c| {
+            pl.items.iter().find_map(|item| c.iter().find(|e| item.path.starts_with(&e.folder())).cloned())
+        });
+        if let Some(e) = &entry {
+            self.ensure_cover(e);
+        }
+        let mosaic = Rect::from_min_size(outer.min, vec2(header, header));
+        p.rect_filled(mosaic, CornerRadius::same(12), SURFACE_ELEVATED());
+        match entry.as_ref().and_then(|e| self.covers.get(&e.id)).and_then(|t| t.as_ref()) {
+            Some(tex) => {
+                p.image(tex.id(), mosaic.shrink(4.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
+            }
+            None => icons::draw(p, Rect::from_center_size(mosaic.center(), vec2(36.0, 36.0)), Icon::List, MUTED(), 2.0),
+        }
+
+        let animes: BTreeSet<String> = pl.items.iter().filter_map(|i| anime_of(&i.path)).collect();
+        let bytes: i64 = pl.items.iter().map(|i| i.size).sum();
+        let meta = format!("{} episódios • {} animes • {}", pl.items.len(), animes.len(), format_size(bytes));
+        let tx = mosaic.right() + 22.0;
+        text(p, pos2(tx, mosaic.top() + 4.0), "PLAYLIST", font(11.0, 700), PRIMARY());
+        text(p, pos2(tx, mosaic.top() + 24.0), &truncate(&pl.name, 40), font(26.0, 700), FOREGROUND());
+        text(p, pos2(tx, mosaic.top() + 62.0), &meta, font(13.0, 400), MUTED());
+
+        let by = mosaic.bottom() - 42.0;
+        let has_items = !pl.items.is_empty();
+        if primary_button(ui, p, Rect::from_min_size(pos2(tx, by), vec2(148.0, 42.0)), ui.scope_id().with("pl-play"), "Reproduzir", has_items, "Tocar a playlist").clicked()
+            && has_items
+        {
+            self.play_playlist(ui.ctx(), id, 0, false);
+        }
+        if secondary_button(ui, p, Rect::from_min_size(pos2(tx + 160.0, by), vec2(118.0, 42.0)), ui.scope_id().with("pl-shuffle"), "Aleatório", has_items, "Ordem aleatória").clicked()
+            && has_items
+        {
+            self.play_playlist(ui.ctx(), id, 0, true);
+        }
+        if secondary_button(
+            ui,
+            p,
+            Rect::from_min_size(pos2(tx + 290.0, by), vec2(188.0, 42.0)),
+            ui.scope_id().with("pl-add"),
+            "Adicionar episódios",
+            true,
+            "Voltar ao acervo e escolher o que entra",
+        )
+        .clicked()
+        {
+            self.active_playlist = None;
+            self.go(ui.ctx(), String::new());
+        }
+
+        let head_y = outer.top() + head_offset;
+        p.hline(outer.left()..=outer.right(), head_y, Stroke::new(1.0, BORDER_HALF()));
+        text(p, pos2(outer.left() + 110.0, head_y + 8.0), "TÍTULO", font(11.0, 600), MUTED());
+        text(p, pos2(outer.right() - 250.0, head_y + 8.0), "ANIME", font(11.0, 600), MUTED());
+        text(p, pos2(outer.right() - 96.0, head_y + 8.0), "TAMANHO", font(11.0, 600), MUTED());
+
+        if !has_items {
+            centered(p, rect.center().x, head_y + 80.0, "Playlist vazia: adicione episódios pelo acervo");
+            return;
+        }
+
+        let mut play = None;
+        let mut remove = None;
+        for (i, item) in pl.items.iter().enumerate() {
+            let row = Rect::from_min_size(pos2(outer.left(), head_y + 26.0 + i as f32 * 56.0), vec2(outer.width(), 56.0));
+            if !rect.intersects(row) {
+                continue;
+            }
+            let resp = ui.interact(row, ui.scope_id().with(("pl-row", i)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+            }
+            text(p, pos2(row.left() + 8.0, row.center().y - 8.0), &(i + 1).to_string(), font(12.0, 500), MUTED());
+
+            // Cada linha usa a capa do próprio anime, não a do primeiro item.
+            let row_entry = self
+                .catalog
+                .as_ref()
+                .and_then(|c| c.iter().find(|e| item.path.starts_with(&e.folder())).cloned());
+            if let Some(e) = &row_entry {
+                self.ensure_cover(e);
+            }
+            let thumb = Rect::from_min_size(pos2(row.left() + 34.0, row.top() + 10.0), vec2(64.0, 36.0));
+            match row_entry.as_ref().and_then(|e| self.covers.get(&e.id)).and_then(|t| t.as_ref()) {
+                Some(tex) => {
+                    p.image(tex.id(), thumb, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
+                }
+                None => {
+                    p.rect_filled(thumb, CornerRadius::same(4), SURFACE());
+                }
+            }
+
+            let series = row_entry
+                .as_ref()
+                .map(|e| e.title.clone())
+                .or_else(|| anime_of(&item.path).and_then(|p| p.rsplit('/').next().map(|s| s.to_owned())))
+                .unwrap_or_default();
+            let title_x = row.left() + 110.0;
+            let anime_x = outer.right() - 250.0;
+            let title = truncate_w(p, &item.name, font(14.0, 600), anime_x - title_x - 24.0);
+            text(p, pos2(title_x, row.center().y - 9.0), &title, font(14.0, 600), FOREGROUND());
+            text(
+                p,
+                pos2(anime_x, row.center().y - 8.0),
+                &truncate_w(p, &series, font(12.0, 400), outer.right() - 104.0 - anime_x),
+                font(12.0, 400),
+                MUTED(),
+            );
+            let size = format_size(item.size);
+            let size_w = text_width_p(p, &size, font(12.0, 400));
+            text(p, pos2(outer.right() - 40.0 - size_w, row.center().y - 8.0), &size, font(12.0, 400), MUTED());
+
+            let rm = Rect::from_center_size(pos2(outer.right() - 26.0, row.center().y), vec2(28.0, 28.0));
+            let rm_resp = ui.interact(rm, ui.scope_id().with(("pl-rm", i)), Sense::click()).on_hover_text("Remover da playlist");
+            if resp.hovered() || rm_resp.hovered() {
+                icons::draw(
+                    p,
+                    Rect::from_center_size(rm.center(), vec2(12.0, 12.0)),
+                    Icon::X,
+                    if rm_resp.hovered() { DESTRUCTIVE() } else { MUTED() },
+                    2.0,
+                );
+            }
+            if rm_resp.clicked() {
+                remove = Some(i);
+            } else if resp.clicked() {
+                play = Some(i);
+            }
+        }
+
+        if let Some(i) = remove {
+            self.playlists.remove_item(id, i);
+            self.save_playlists();
+        } else if let Some(i) = play {
+            self.play_playlist(ui.ctx(), id, i, false);
+        }
+    }
+
+    fn playlist_picker_ui(&mut self, ui: &mut egui::Ui, p: &egui::Painter) {
+        if !self.pl_picker {
+            return;
+        }
+        let Some(anchor) = self.pl_picker_anchor else {
+            self.pl_picker = false;
+            return;
+        };
+        let row_h = 36.0;
+        let shown = self.playlists.playlists.len().min(6);
+        let w = 260.0;
+        let h = 8.0 + shown as f32 * row_h + row_h + 8.0;
+        let x = (anchor.right() - w).max(12.0);
+        let panel = Rect::from_min_size(pos2(x, anchor.top() - 6.0 - h), vec2(w, h));
+
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if ui.input(|i| i.pointer.any_click())
+            && pointer.map(|pos| !panel.contains(pos) && !anchor.contains(pos)).unwrap_or(false)
+        {
+            self.pl_picker = false;
+            self.pl_pending.clear();
+            return;
+        }
+
+        p.rect_filled(panel.translate(vec2(0.0, 4.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+
+        let mut chosen = None;
+        for (i, pl) in self.playlists.playlists.iter().take(6).enumerate() {
+            let row = Rect::from_min_size(pos2(panel.left() + 6.0, panel.top() + 8.0 + i as f32 * row_h), vec2(w - 12.0, row_h));
+            let resp = ui.interact(row, ui.scope_id().with(("pl-pick", i)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
+            }
+            icons::draw(
+                p,
+                Rect::from_center_size(pos2(row.left() + 16.0, row.center().y), vec2(13.0, 13.0)),
+                Icon::List,
+                MUTED(),
+                2.0,
+            );
+            text(p, pos2(row.left() + 32.0, row.center().y - 8.0), &truncate(&pl.name, 28), font(13.0, 500), FOREGROUND());
+            if resp.clicked() {
+                chosen = Some(pl.id);
+            }
+        }
+
+        let new_row = Rect::from_min_size(pos2(panel.left() + 6.0, panel.top() + 8.0 + shown as f32 * row_h), vec2(w - 12.0, row_h));
+        let new_resp = ui.interact(new_row, ui.scope_id().with("pl-pick-new"), Sense::click());
+        if new_resp.hovered() {
+            p.rect_filled(new_row, CornerRadius::same(6), SECONDARY_HALF());
+        }
+        icons::draw(
+            p,
+            Rect::from_center_size(pos2(new_row.left() + 16.0, new_row.center().y), vec2(13.0, 13.0)),
+            Icon::Plus,
+            PRIMARY(),
+            2.0,
+        );
+        text(p, pos2(new_row.left() + 32.0, new_row.center().y - 8.0), "Nova playlist", font(13.0, 500), PRIMARY());
+
+        if chosen.is_some() || new_resp.clicked() {
+            let id = match chosen {
+                Some(id) => id,
+                None => self.playlists.create(""),
+            };
+            let items = std::mem::take(&mut self.pl_pending);
+            if self.playlists.add(id, items) > 0 {
+                self.save_playlists();
+            }
+            self.pl_target = Some(id);
+            self.pl_picker = false;
+        }
     }
 
     fn catalog_content(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
@@ -2183,6 +2637,19 @@ impl App {
         p.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: RADIUS_CARD, se: RADIUS_CARD }, SECONDARY_HALF());
         p.hline(rect.left()..=rect.right(), rect.top(), Stroke::new(1.0, BORDER_HALF()));
 
+        if let Some(id) = self.active_playlist {
+            if let Some(pl) = self.playlists.get(id) {
+                let cy = rect.center().y;
+                let mut x = rect.left() + 14.0;
+                x += draw_badge(p, pos2(x, cy - 15.0), &pl.items.len().to_string(), "episódios", Icon::Play) + 10.0;
+                let bytes: i64 = pl.items.iter().map(|i| i.size).sum();
+                if bytes > 0 {
+                    text(p, pos2(x, cy - 8.0), &format_size(bytes), font(12.0, 500), MUTED());
+                }
+                return;
+            }
+        }
+
         let (folders, files, bytes) = self.counts();
         let cy = rect.center().y;
         let mut x = rect.left() + 14.0;
@@ -2190,7 +2657,27 @@ impl App {
         x += draw_badge(p, pos2(x, cy - 15.0), &folders.to_string(), "pastas", Icon::Folder) + 8.0;
         x += draw_badge(p, pos2(x, cy - 15.0), &files.to_string(), "arquivos", Icon::File) + 12.0;
         if bytes > 0 {
+            let bw = text_width_p(p, &format_size(bytes), font(12.0, 500));
             text(p, pos2(x, cy - 8.0), &format_size(bytes), font(12.0, 500), MUTED());
+            x += bw + 12.0;
+        }
+
+        // Pasta inteira para a playlist: os episódios já estão na listagem.
+        let folder_items = self.folder_items();
+        let folder_btn = Rect::from_min_size(pos2(x, cy - 16.0), vec2(150.0, 32.0));
+        if secondary_button(
+            ui,
+            p,
+            folder_btn,
+            ui.scope_id().with("pl-add-folder"),
+            "Adicionar pasta",
+            !folder_items.is_empty(),
+            "Adicionar todos os vídeos desta pasta à playlist",
+        )
+        .clicked()
+        {
+            self.pl_picker_anchor = Some(folder_btn);
+            self.add_to_playlist(folder_items);
         }
 
         // Ações de seleção à direita (download em lote ainda não existe no núcleo: botão desabilitado).
@@ -2207,6 +2694,27 @@ impl App {
         let _ = primary_button(ui, p, dl_rect, ui.scope_id().with("bulk-dl"), "Baixar selecionados", false, dl_tip);
 
         if sel_count > 0 {
+            let items = self.selected_items();
+
+            rx -= 8.0;
+            let add_w = 168.0;
+            rx -= add_w;
+            let add_rect = Rect::from_min_size(pos2(rx, cy - 16.0), vec2(add_w, 32.0));
+            if secondary_button(
+                ui,
+                p,
+                add_rect,
+                ui.scope_id().with("pl-add-selected"),
+                "Adicionar à playlist",
+                true,
+                "Adicionar os marcados à playlist",
+            )
+            .clicked()
+            {
+                self.pl_picker_anchor = Some(add_rect);
+                self.add_to_playlist(items);
+            }
+
             rx -= 8.0;
             let clr_w = 72.0;
             rx -= clr_w;
@@ -2218,6 +2726,30 @@ impl App {
             let sw = text_width_p(p, &sel_label, font(12.0, 500));
             text(p, pos2(rx - sw - 12.0, cy - 8.0), &sel_label, font(12.0, 500), FOREGROUND());
         }
+    }
+
+    fn selected_items(&self) -> Vec<playlist::Item> {
+        let Some(listing) = &self.listing else { return Vec::new() };
+        let mut items: Vec<playlist::Item> = listing
+            .files
+            .iter()
+            .filter(|f| !f.is_directory && self.selected.contains(&f.name))
+            .map(|f| playlist::Item { path: join_path(&self.path, &f.name), name: f.name.clone(), size: f.size })
+            .collect();
+        items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        items
+    }
+
+    fn folder_items(&self) -> Vec<playlist::Item> {
+        let Some(listing) = &self.listing else { return Vec::new() };
+        let mut items: Vec<playlist::Item> = listing
+            .files
+            .iter()
+            .filter(|f| !f.is_directory && is_video(&f.name))
+            .map(|f| playlist::Item { path: join_path(&self.path, &f.name), name: f.name.clone(), size: f.size })
+            .collect();
+        items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        items
     }
 
     fn set_player_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -2439,6 +2971,20 @@ impl App {
             if ui.put(vol_r, egui::Slider::new(&mut vol, 0.0..=150.0).show_value(false)).changed() {
                 if let Ok(pl) = player.lock() {
                     pl.set_volume(vol as f64);
+                }
+            }
+
+            // Fila: anterior e próximo só aparecem quando há playlist tocando.
+            if self.queue.len() > 1 {
+                let prev_r = Rect::from_min_size(pos2(card.left() + 336.0, row_y - 14.0), vec2(32.0, 28.0));
+                let has_prev = self.queue_pos > 0;
+                if icon_button(ui, p, prev_r, ui.scope_id().with("player-prev"), Icon::ArrowLeft, FOREGROUND(), has_prev, "Episódio anterior").clicked() {
+                    self.queue_step(ui.ctx(), -1);
+                }
+                let next_r = Rect::from_min_size(pos2(card.left() + 372.0, row_y - 14.0), vec2(32.0, 28.0));
+                let has_next = self.queue_pos + 1 < self.queue.len();
+                if icon_button(ui, p, next_r, ui.scope_id().with("player-next"), Icon::ArrowRight, FOREGROUND(), has_next, "Próximo episódio").clicked() {
+                    self.queue_step(ui.ctx(), 1);
                 }
             }
 
@@ -3287,11 +3833,76 @@ fn join_path(base: &str, name: &str) -> String {
     }
 }
 
+/// Pasta do episódio: `Animes/B/Naruto/01.mkv` -> `Animes/B/Naruto`.
+fn anime_of(path: &str) -> Option<String> {
+    path.rsplit_once('/').map(|(dir, _)| dir.to_owned())
+}
+
+fn is_video(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "mkv" | "mp4" | "avi" | "m4v" | "webm" | "mov" | "ts" | "wmv" | "flv")
+}
+
+/// Ordem humana: `E2` antes de `E10`, e maiúsculas/minúsculas empatam.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut a = a.chars().peekable();
+    let mut b = b.chars().peekable();
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let na = take_number(&mut a);
+                let nb = take_number(&mut b);
+                if na != nb {
+                    return na.cmp(&nb);
+                }
+            }
+            (Some(ca), Some(cb)) => {
+                let (la, lb) = (ca.to_ascii_lowercase(), cb.to_ascii_lowercase());
+                if la != lb {
+                    return la.cmp(&lb);
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+fn take_number(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> u64 {
+    let mut n: u64 = 0;
+    while let Some(c) = it.peek().copied().filter(|c| c.is_ascii_digit()) {
+        n = n.saturating_mul(10).saturating_add((c as u8 - b'0') as u64);
+        it.next();
+    }
+    n
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_owned();
     }
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Corta pelo pixel medido: em fonte proporcional a contagem de caracteres erra e esconde o fim útil.
+fn truncate_w(p: &egui::Painter, s: &str, f: FontId, max_w: f32) -> String {
+    if text_width_p(p, s, f.clone()) <= max_w {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        if text_width_p(p, &out, f.clone()) + text_width_p(p, "…", f.clone()) > max_w {
+            out.pop();
+            break;
+        }
+    }
     out.push('…');
     out
 }
@@ -3438,6 +4049,7 @@ impl eframe::App for App {
         self.poll(ui.ctx());
         self.poll_catalog(ui.ctx());
         self.poll_covers(ui.ctx());
+        self.poll_queue_end(ui.ctx());
 
         let now = ui.input(|i| i.time);
         if now >= self.queue_at {
@@ -3951,5 +4563,23 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(52_921_308), "50 MB");
         assert_eq!(format_size(1_048_576), "1.0 MB");
+    }
+
+    #[test]
+    fn natural_order_puts_episode_2_before_10() {
+        let mut names = vec!["Ep 10.mkv", "Ep 2.mkv", "ep 1.mkv", "Ep 2 (2).mkv"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        // O espaço ordena antes do ponto, então a variação "(2)" vem logo depois do episódio 2.
+        assert_eq!(names, ["ep 1.mkv", "Ep 2 (2).mkv", "Ep 2.mkv", "Ep 10.mkv"]);
+    }
+
+    #[test]
+    fn only_video_extensions_enter_a_playlist_folder() {
+        assert!(is_video("01.mkv"));
+        assert!(is_video("02.MP4"));
+        assert!(!is_video("legenda.srt"));
+        assert!(!is_video("sem-extensao"));
+        assert_eq!(anime_of("Animes/B/Naruto/01.mkv").as_deref(), Some("Animes/B/Naruto"));
+        assert_eq!(anime_of("solto.mkv"), None);
     }
 }
