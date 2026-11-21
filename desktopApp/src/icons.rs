@@ -25,6 +25,7 @@ pub enum Icon {
     Info,
     X,
     Plus,
+    Pencil,
     Check,
     Pause,
     Play,
@@ -153,6 +154,16 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
         Icon::Plus => {
             line(&[map(5.0, 12.0), map(19.0, 12.0)]);
             line(&[map(12.0, 5.0), map(12.0, 19.0)]);
+        }
+        Icon::Pencil => {
+            stroke_path(
+                p,
+                "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
+                s,
+                rect,
+                st,
+            );
+            stroke_path(p, "m15 5 4 4", s, rect, st);
         }
         Icon::Check => stroke_path(p, "M20 6 9 17l-5-5", s, rect, st),
         Icon::Pause => {

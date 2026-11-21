@@ -9,7 +9,7 @@ Projeto independente e não oficial, sem vínculo com o Anitsu ou o Discord.
 ## O que tem
 
 - **Acervo**: navegação por pastas, grade ou lista, favoritos e contador de pastas/arquivos.
-- **Playlists**: junte episódios de animes diferentes numa mesma fila e assista intercalado, sem cansar de uma série só. Na tela de pastas, "Adicionar pasta" manda todos os vídeos da pasta atual; com arquivos selecionados, "Adicionar à playlist" manda só eles; a playlist toca em ordem ou aleatória, com botão de anterior/próximo no player.
+- **Playlists**: junte episódios de animes diferentes numa mesma fila e assista intercalado, sem cansar de uma série só. Na tela de pastas, "Adicionar pasta" manda todos os vídeos da pasta atual; com arquivos selecionados, "Adicionar à playlist" manda só eles; a playlist toca em ordem ou aleatória, com botão de anterior/próximo no player. Dá para renomear pelo lápis e trocar a capa: um anime da própria playlist (capa do catálogo) ou um PNG/JPG do computador, copiado para `%LOCALAPPDATA%\AniGUI\covers`.
 - **Catálogo**: capas, ano, episódios e nota, com filtro A–Z e cards que abrem direto a pasta certa.
 - **Busca local**: tolera acento e pontuação, então `re:zero` acha `Re-Zero kara Hajimeru Isekai Seikatsu`.
 - **Downloads**: pausa e retomada por arquivo, downloads simultâneos e fila que continua depois de fechar o app.
@@ -17,6 +17,8 @@ Projeto independente e não oficial, sem vínculo com o Anitsu ou o Discord.
 - **Configurações**: pasta de destino, threads por arquivo, downloads simultâneos, tema escuro/claro, player e caminhos.
 
 ![Catálogo](docs/catalogo.png)
+
+![Playlist](docs/playlist.png)
 
 ## Requisitos
 

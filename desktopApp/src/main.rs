@@ -130,6 +130,13 @@ struct App {
     pl_picker: bool,
     pl_picker_anchor: Option<Rect>,
     pl_pending: Vec<playlist::Item>,
+    pl_rename: Option<String>,
+    pl_rename_fresh: bool,
+    pl_cover_picker: bool,
+    pl_cover_anchor: Option<Rect>,
+    /// Capa local em uso: nome do arquivo em `covers/` e a textura já carregada.
+    pl_custom: Option<(String, Option<egui::TextureHandle>)>,
+    pl_cover_error: Option<String>,
     queue: Vec<playlist::Item>,
     queue_pos: usize,
     queue_eof_handled: bool,
@@ -204,6 +211,12 @@ impl App {
             pl_picker: false,
             pl_picker_anchor: None,
             pl_pending: Vec::new(),
+            pl_rename: None,
+            pl_rename_fresh: false,
+            pl_cover_picker: false,
+            pl_cover_anchor: None,
+            pl_custom: None,
+            pl_cover_error: None,
             queue: Vec::new(),
             queue_pos: 0,
             queue_eof_handled: false,
@@ -508,6 +521,53 @@ impl App {
         if self.covers.values().any(|v| v.is_none()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(240));
         }
+    }
+
+    /// Capa local da playlist: lê `covers/<nome>` uma vez e guarda a textura.
+    fn ensure_pl_cover(&mut self, ctx: &egui::Context, name: &str) {
+        if self.pl_custom.as_ref().is_some_and(|(k, _)| k == name) {
+            return;
+        }
+        let file = vault::data_dir().join("covers").join(name);
+        let tex = std::fs::read(&file).ok().and_then(|b| decode_tex(ctx, &b, &format!("pl-{name}")));
+        self.pl_custom = Some((name.to_owned(), tex));
+    }
+
+    fn set_cover(&mut self, id: u64, spec: Option<String>) {
+        if let Some(pl) = self.playlists.get_mut(id) {
+            pl.cover = spec;
+        }
+        self.pl_custom = None;
+        self.save_playlists();
+    }
+
+    /// Copia uma imagem escolhida no disco para `covers/playlist-<id>.png` (reencodada, tamanho de capa).
+    fn pick_cover_file(&mut self, id: u64) {
+        let Some(path) = pick_image() else { return };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.pl_cover_error = Some(format!("não abriu a imagem: {e}"));
+                return;
+            }
+        };
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i,
+            Err(_) => {
+                self.pl_cover_error = Some("formato não suportado, use PNG ou JPG".to_owned());
+                return;
+            }
+        };
+        let dir = vault::data_dir().join("covers");
+        let _ = std::fs::create_dir_all(&dir);
+        let name = format!("playlist-{id}.png");
+        if let Err(e) = img.thumbnail(720, 1080).save(dir.join(&name)) {
+            self.pl_cover_error = Some(format!("gravar capa: {e}"));
+            return;
+        }
+        self.pl_cover_error = None;
+        self.set_cover(id, Some(format!("file:{name}")));
+        self.pl_cover_picker = false;
     }
 
     fn toggle_catalog(&mut self, ctx: &egui::Context) {
@@ -1902,6 +1962,7 @@ impl App {
 
         if self.active_playlist.is_some() {
             self.playlist_view(ui, p, inner);
+            self.pl_cover_picker_ui(ui, p);
             self.explorer_scrollbar(ui, p, inner);
             return;
         }
@@ -1952,19 +2013,32 @@ impl App {
         self.handle_scroll(ui, rect, (height - rect.height()).max(0.0));
         let outer = Rect::from_min_size(pos2(rect.left(), rect.top() - self.scroll), vec2(rect.width(), height));
 
-        // Capa: pasta do primeiro episódio que exista no catálogo.
-        let entry = self.catalog.as_ref().and_then(|c| {
-            pl.items.iter().find_map(|item| c.iter().find(|e| item.path.starts_with(&e.folder())).cloned())
-        });
-        if let Some(e) = &entry {
+        // Capa: a escolhida pelo usuário, senão a do primeiro episódio que exista no catálogo.
+        let chosen = match pl.cover.as_deref() {
+            Some(spec) => match spec.strip_prefix("anime:").and_then(|s| s.parse::<i64>().ok()) {
+                Some(want) => self.catalog.as_ref().and_then(|c| c.iter().find(|e| e.id == want).cloned()),
+                None => None,
+            },
+            None => self.catalog.as_ref().and_then(|c| {
+                pl.items.iter().find_map(|item| c.iter().find(|e| item.path.starts_with(&e.folder())).cloned())
+            }),
+        };
+        let local = pl.cover.as_deref().and_then(|s| s.strip_prefix("file:")).map(|s| s.to_owned());
+        if let Some(e) = &chosen {
             self.ensure_cover(e);
+        }
+        if let Some(name) = &local {
+            self.ensure_pl_cover(ui.ctx(), name);
         }
         let mosaic = Rect::from_min_size(outer.min, vec2(header, header));
         p.rect_filled(mosaic, CornerRadius::same(12), SURFACE_ELEVATED());
-        match entry.as_ref().and_then(|e| self.covers.get(&e.id)).and_then(|t| t.as_ref()) {
-            Some(tex) => {
-                p.image(tex.id(), mosaic.shrink(4.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
-            }
+        let cover_tex = local
+            .as_ref()
+            .and_then(|n| self.pl_custom.as_ref().filter(|(k, _)| k == n).and_then(|(_, t)| t.as_ref()))
+            .or_else(|| chosen.as_ref().and_then(|e| self.covers.get(&e.id)).and_then(|t| t.as_ref()))
+            .cloned();
+        match &cover_tex {
+            Some(tex) => draw_cover(p, tex, mosaic.shrink(4.0)),
             None => icons::draw(p, Rect::from_center_size(mosaic.center(), vec2(36.0, 36.0)), Icon::List, MUTED(), 2.0),
         }
 
@@ -1973,7 +2047,77 @@ impl App {
         let meta = format!("{} episódios • {} animes • {}", pl.items.len(), animes.len(), format_size(bytes));
         let tx = mosaic.right() + 22.0;
         text(p, pos2(tx, mosaic.top() + 4.0), "PLAYLIST", font(11.0, 700), PRIMARY());
-        text(p, pos2(tx, mosaic.top() + 24.0), &truncate(&pl.name, 40), font(26.0, 700), FOREGROUND());
+
+        // Nome: clique no lápis troca por um campo de edição no lugar.
+        let mut rename_to: Option<(String, bool)> = None;
+        if let Some(buf) = self.pl_rename.as_mut() {
+            let field = Rect::from_min_size(pos2(tx - 6.0, mosaic.top() + 20.0), vec2(360.0, 36.0));
+            p.rect_filled(field, CornerRadius::same(RADIUS_CONTROL), SURFACE_ELEVATED());
+            p.rect_stroke(field, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY()), StrokeKind::Inside);
+            let resp = ui.put(
+                field.shrink2(vec2(8.0, 2.0)),
+                egui::TextEdit::singleline(buf)
+                    .id(ui.scope_id().with("pl-rename-field"))
+                    .font(font(24.0, 700))
+                    .text_color(FOREGROUND())
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::symmetric(4, 4)),
+            );
+            if self.pl_rename_fresh {
+                resp.request_focus();
+                self.pl_rename_fresh = false;
+            }
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc || resp.lost_focus() {
+                rename_to = Some((buf.trim().to_owned(), esc));
+            }
+        } else {
+            let name_txt = truncate(&pl.name, 40);
+            text(p, pos2(tx, mosaic.top() + 24.0), &name_txt, font(26.0, 700), FOREGROUND());
+            let pen = Rect::from_min_size(pos2(tx + text_width_p(p, &name_txt, font(26.0, 700)) + 10.0, mosaic.top() + 30.0), vec2(22.0, 22.0));
+            let pen_resp = ui.interact(pen, ui.scope_id().with("pl-rename-btn"), Sense::click()).on_hover_text("Renomear playlist");
+            icons::draw(
+                p,
+                Rect::from_center_size(pen.center(), vec2(13.0, 13.0)),
+                Icon::Pencil,
+                if pen_resp.hovered() { PRIMARY() } else { MUTED() },
+                2.0,
+            );
+            if pen_resp.clicked() {
+                self.pl_rename = Some(pl.name.clone());
+                self.pl_rename_fresh = true;
+            }
+        }
+        if let Some((name, cancelled)) = rename_to {
+            if !cancelled && !name.is_empty() && name != pl.name {
+                if let Some(p2) = self.playlists.get_mut(id) {
+                    p2.name = name;
+                }
+                self.save_playlists();
+            }
+            self.pl_rename = None;
+        }
+
+        // Capa: clicar na imagem abre o seletor.
+        let cover_resp = ui.interact(mosaic, ui.scope_id().with("pl-cover"), Sense::click()).on_hover_text("Trocar capa");
+        if cover_resp.hovered() {
+            let pill = Rect::from_min_size(pos2(mosaic.left() + 8.0, mosaic.bottom() - 34.0), vec2(mosaic.width() - 16.0, 26.0));
+            p.rect_filled(pill, CornerRadius::same(6), OVERLAY());
+            icons::draw(
+                p,
+                Rect::from_center_size(pos2(pill.left() + 14.0, pill.center().y), vec2(12.0, 12.0)),
+                Icon::Pencil,
+                WHITE(),
+                2.0,
+            );
+            text(p, pos2(pill.left() + 26.0, pill.center().y - 8.0), "Trocar capa", font(12.0, 600), WHITE());
+        }
+        if cover_resp.clicked() {
+            self.pl_cover_picker = true;
+            self.pl_cover_anchor = Some(mosaic);
+            self.pl_cover_error = None;
+        }
+
         text(p, pos2(tx, mosaic.top() + 62.0), &meta, font(13.0, 400), MUTED());
 
         let by = mosaic.bottom() - 42.0;
@@ -2037,9 +2181,7 @@ impl App {
             }
             let thumb = Rect::from_min_size(pos2(row.left() + 34.0, row.top() + 10.0), vec2(64.0, 36.0));
             match row_entry.as_ref().and_then(|e| self.covers.get(&e.id)).and_then(|t| t.as_ref()) {
-                Some(tex) => {
-                    p.image(tex.id(), thumb, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
-                }
+                Some(tex) => draw_cover(p, tex, thumb),
                 None => {
                     p.rect_filled(thumb, CornerRadius::same(4), SURFACE());
                 }
@@ -2088,6 +2230,133 @@ impl App {
             self.save_playlists();
         } else if let Some(i) = play {
             self.play_playlist(ui.ctx(), id, i, false);
+        }
+    }
+
+    /// Seletor de capa: um anime da playlist (capa do catálogo) ou imagem do computador.
+    fn pl_cover_picker_ui(&mut self, ui: &mut egui::Ui, p: &egui::Painter) {
+        if !self.pl_cover_picker {
+            return;
+        }
+        let (Some(anchor), Some(id)) = (self.pl_cover_anchor, self.active_playlist) else {
+            self.pl_cover_picker = false;
+            return;
+        };
+        let Some(pl) = self.playlists.get(id).cloned() else {
+            self.pl_cover_picker = false;
+            return;
+        };
+
+        let mut picks: Vec<catalog::Entry> = Vec::new();
+        if let Some(cat) = &self.catalog {
+            for item in &pl.items {
+                if let Some(e) = cat.iter().find(|e| !e.image.is_empty() && item.path.starts_with(&e.folder())) {
+                    if !picks.iter().any(|q| q.id == e.id) {
+                        picks.push(e.clone());
+                    }
+                    if picks.len() == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        for e in &picks {
+            self.ensure_cover(e);
+        }
+
+        let custom = pl.cover.is_some();
+        let w = 300.0;
+        let h = 30.0 + picks.len() as f32 * 44.0 + 8.0 + 40.0 + if custom { 40.0 } else { 0.0 } + 26.0;
+        let max_x = (ui.clip_rect().right() - 8.0).max(anchor.left() + w);
+        let x = (anchor.right() + 12.0).min(max_x - w).max(anchor.left());
+        let panel = Rect::from_min_size(pos2(x, anchor.top()), vec2(w, h));
+
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if ui.input(|i| i.pointer.any_click())
+            && pointer.map(|q| !panel.contains(q) && !anchor.contains(q)).unwrap_or(false)
+        {
+            self.pl_cover_picker = false;
+            return;
+        }
+
+        p.rect_filled(panel.translate(vec2(0.0, 4.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+        text(p, pos2(panel.left() + 12.0, panel.top() + 10.0), "Capa da playlist", font(12.0, 600), MUTED());
+
+        let mut set: Option<Option<String>> = None;
+        let mut y = panel.top() + 30.0;
+        for e in &picks {
+            let row = Rect::from_min_size(pos2(panel.left() + 8.0, y), vec2(w - 16.0, 40.0));
+            let resp = ui.interact(row, ui.scope_id().with(("pl-cover-pick", e.id)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
+            }
+            let thumb = Rect::from_min_size(pos2(row.left() + 4.0, row.top() + 4.0), vec2(28.0, 32.0));
+            match self.covers.get(&e.id).and_then(|t| t.as_ref()) {
+                Some(tex) => draw_cover(p, tex, thumb),
+                None => {
+                    p.rect_filled(thumb, CornerRadius::same(4), SURFACE_ELEVATED());
+                }
+            }
+            let spec = format!("anime:{}", e.id);
+            let selected = pl.cover.as_deref() == Some(spec.as_str());
+            let label = truncate_w(p, &e.title, font(12.0, 500), w - 92.0);
+            text(
+                p,
+                pos2(thumb.right() + 8.0, row.center().y - 8.0),
+                &label,
+                font(12.0, 500),
+                if selected { PRIMARY() } else { FOREGROUND() },
+            );
+            if resp.clicked() {
+                set = Some(Some(spec));
+            }
+            y += 44.0;
+        }
+
+        y += 8.0;
+        let file_btn = Rect::from_min_size(pos2(panel.left() + 8.0, y), vec2(w - 16.0, 32.0));
+        if secondary_button(
+            ui,
+            p,
+            file_btn,
+            ui.scope_id().with("pl-cover-file"),
+            "Escolher imagem…",
+            true,
+            "Abrir um PNG ou JPG do computador",
+        )
+        .clicked()
+        {
+            self.pick_cover_file(id);
+            return;
+        }
+        y += 40.0;
+
+        if custom {
+            let reset = Rect::from_min_size(pos2(panel.left() + 8.0, y), vec2(w - 16.0, 32.0));
+            if secondary_button(
+                ui,
+                p,
+                reset,
+                ui.scope_id().with("pl-cover-reset"),
+                "Voltar à capa do anime",
+                true,
+                "Remove a capa escolhida",
+            )
+            .clicked()
+            {
+                set = Some(None);
+            }
+            y += 40.0;
+        }
+        if let Some(e) = &self.pl_cover_error {
+            text(p, pos2(panel.left() + 12.0, y), &truncate(e, 42), font(11.0, 400), DESTRUCTIVE());
+        }
+
+        if let Some(spec) = set {
+            self.set_cover(id, spec);
+            self.pl_cover_picker = false;
         }
     }
 
@@ -2319,9 +2588,7 @@ impl App {
             );
             let cover = Rect::from_min_size(card.min, vec2(card_w, cover_h));
             match self.covers.get(&entry.id).and_then(|c| c.as_ref()) {
-                Some(tex) => {
-                    cp.image(tex.id(), cover, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), WHITE());
-                }
+                Some(tex) => draw_cover(cp, tex, cover),
                 None => {
                     cp.rect_filled(cover, CornerRadius { nw: RADIUS_CARD, ne: RADIUS_CARD, sw: 0, se: 0 }, SURFACE_ELEVATED());
                     icons::draw(
@@ -4187,6 +4454,109 @@ fn decode_cover(ctx: &egui::Context, bytes: &[u8], key: i64) -> Option<egui::Tex
     let (w, h) = (img.width().max(1), img.height().max(1));
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture(format!("cover-{key}"), color, egui::TextureOptions::LINEAR))
+}
+
+fn decode_tex(ctx: &egui::Context, bytes: &[u8], name: &str) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.thumbnail(360, 540).to_rgba8();
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture(name.to_owned(), color, egui::TextureOptions::LINEAR))
+}
+
+/// Desenha preenchendo o retângulo sem esticar: corta o excesso da imagem (cover).
+fn draw_cover(p: &egui::Painter, tex: &egui::TextureHandle, rect: Rect) {
+    let size = tex.size_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let target = rect.width() / rect.height();
+    let source = size.x / size.y;
+    let uv = if source > target {
+        let w = target / source;
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = source / target;
+        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+    };
+    p.image(tex.id(), rect, uv, WHITE());
+}
+
+/// Diálogo nativo de arquivo (comdlg32), sem dependência nova.
+#[cfg(target_os = "windows")]
+fn pick_image() -> Option<std::path::PathBuf> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        hwnd_owner: *mut core::ffi::c_void,
+        instance: *mut core::ffi::c_void,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_custom_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        hook: *mut core::ffi::c_void,
+        custom_data: usize,
+        reserved: *mut core::ffi::c_void,
+        reserved2: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter: Vec<u16> = "Imagens\0*.png;*.jpg;*.jpeg\0Todos os arquivos\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Escolher capa\0".encode_utf16().collect();
+    let mut file = vec![0u16; 1024];
+    let mut ofn = OpenFileNameW {
+        struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        instance: std::ptr::null_mut(),
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_custom_filter: 0,
+        filter_index: 1,
+        file: file.as_mut_ptr(),
+        max_file: file.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: title.as_ptr(),
+        flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        hook: std::ptr::null_mut(),
+        custom_data: 0,
+        reserved: std::ptr::null_mut(),
+        reserved2: 0,
+        flags_ex: 0,
+    };
+    // SAFETY: struct layout espelha OPENFILENAMEW e os buffers vivem até o retorno da chamada.
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&file[..len])))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_image() -> Option<std::path::PathBuf> {
+    None
 }
 
 fn decode_avatar(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {

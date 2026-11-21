@@ -18,6 +18,9 @@ pub struct Item {
 pub struct Playlist {
     pub id: u64,
     pub name: String,
+    /// `anime:<id>` (capa do catálogo) ou `file:<nome>` dentro de `covers/`. Ausente = capa do primeiro anime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
     #[serde(default)]
     pub items: Vec<Item>,
 }
@@ -43,6 +46,7 @@ impl Store {
         self.playlists.push(Playlist {
             id,
             name: if name.is_empty() { format!("Playlist {id}") } else { name.to_owned() },
+            cover: None,
             items: Vec::new(),
         });
         id
@@ -176,6 +180,20 @@ mod tests {
         store.add(id, vec![item("a/1.mkv"), item("a/2.mkv")]);
         store.remove_item(id, 0);
         assert_eq!(store.get(id).unwrap().items[0].path, "a/2.mkv");
+    }
+
+    #[test]
+    fn cover_survives_roundtrip_and_old_json_loads_without_it() {
+        let path = temp("cover");
+        let mut store = Store::default();
+        let id = store.create("Com capa");
+        store.get_mut(id).unwrap().cover = Some("anime:42".to_owned());
+        save_to(&path, &store).unwrap();
+        let back = load_from(&path).unwrap();
+        assert_eq!(back.get(id).unwrap().cover.as_deref(), Some("anime:42"));
+
+        std::fs::write(&path, r#"{"playlists":[{"id":1,"name":"Antiga","items":[]}]}"#).unwrap();
+        assert!(load_from(&path).unwrap().get(1).unwrap().cover.is_none());
     }
 
     #[test]
