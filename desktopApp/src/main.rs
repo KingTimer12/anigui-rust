@@ -225,7 +225,11 @@ impl App {
             profile_anchor: None,
             discord_name: None,
             rx: None,
-            jobs: Arc::new(Mutex::new(if demo { Vec::new() } else { load_queue() })),
+            jobs: Arc::new(Mutex::new(if demo {
+                Vec::new()
+            } else {
+                load_queue(std::path::Path::new(&settings.download_dir))
+            })),
             queue_at: 0.0,
             gate: Arc::new((Mutex::new(0), Condvar::new())),
             avatar: None,
@@ -283,7 +287,7 @@ impl App {
             self.settings_error = Some(format!("destino inválido: {e}"));
             return;
         }
-        let dest = unique_dest(&dir, &name);
+        let dest = unique_dest(&dir, &safe_name(&name));
         let idx = {
             let mut jobs = self.jobs.lock().unwrap();
             jobs.push(Job {
@@ -3998,27 +4002,41 @@ fn queue_file() -> std::path::PathBuf {
     vault::data_dir().join("queue.json")
 }
 
-fn load_queue() -> Vec<Job> {
+fn load_queue(dir: &std::path::Path) -> Vec<Job> {
     let Ok(raw) = std::fs::read_to_string(queue_file()) else { return Vec::new() };
     let items: Vec<QueueItem> = serde_json::from_str(&raw).unwrap_or_default();
     items
         .into_iter()
         // Destino já completo não volta para a fila.
         .filter(|i| !std::path::Path::new(&i.dest).exists())
-        .map(|i| Job {
-            name: i.name,
-            remote: i.remote,
-            dest: std::path::PathBuf::from(i.dest),
-            done: i.done,
-            total: i.total,
-            error: None,
-            waiting: false,
-            cancelled: false,
-            started: false,
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        .map(|i| {
+            let dest = queue_dest(dir, &i);
+            Job {
+                name: i.name,
+                remote: i.remote,
+                dest,
+                done: i.done,
+                total: i.total,
+                error: None,
+                waiting: false,
+                cancelled: false,
+                started: false,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }
         })
         .collect()
+}
+
+/// Destino de um job salvo em disco: reaproveita se ainda está dentro da pasta de downloads
+/// e sem `..`; senão refaz o nome pela regra segura (fila pode ser editada à mão).
+fn queue_dest(dir: &std::path::Path, i: &QueueItem) -> std::path::PathBuf {
+    let old = std::path::Path::new(&i.dest);
+    let inside = old.starts_with(dir) && !old.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    match old.file_name().and_then(|n| n.to_str()) {
+        Some(leaf) if inside && safe_name(leaf) == leaf => old.to_path_buf(),
+        _ => dir.join(safe_name(&i.name)),
+    }
 }
 
 /// Nome de exibição do Discord (`global_name`), não o @.
@@ -4211,6 +4229,37 @@ fn clear_parallel_parts(dest: &std::path::Path, ranges: usize) {
     let mut joined = dest.as_os_str().to_owned();
     joined.push(".part.final");
     let _ = std::fs::remove_file(std::path::PathBuf::from(joined));
+}
+
+/// Nome seguro para gravar: só o último componente, sem caractere inválido do Windows,
+/// sem ponto/espaço no fim e sem nome reservado (CON, NUL, COM1…).
+fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut out: String = base
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 0x20 { '_' } else { c })
+        .collect();
+    out = out.trim_end_matches([' ', '.']).to_owned();
+    if out.is_empty() || out == "." || out == ".." {
+        return "arquivo".to_owned();
+    }
+    // MAX_PATH conta a pasta de destino e o " (n)" do unique_dest.
+    if out.chars().count() > 150 {
+        let path = std::path::Path::new(&out);
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+        let ext = if ext.chars().count() > 12 { String::new() } else { ext };
+        let keep = 150usize.saturating_sub(ext.chars().count());
+        out = format!("{}{ext}", out.chars().take(keep).collect::<String>());
+    }
+    let head = out.split('.').next().unwrap_or(&out).trim_end().to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&head.as_str()) {
+        out.insert(0, '_');
+    }
+    out
 }
 
 fn unique_dest(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -4941,6 +4990,21 @@ mod tests {
         names.sort_by(|a, b| natural_cmp(a, b));
         // O espaço ordena antes do ponto, então a variação "(2)" vem logo depois do episódio 2.
         assert_eq!(names, ["ep 1.mkv", "Ep 2 (2).mkv", "Ep 2.mkv", "Ep 10.mkv"]);
+    }
+
+    #[test]
+    fn download_names_cannot_escape_or_break_windows() {
+        assert_eq!(safe_name("Anime * 01.mkv"), "Anime _ 01.mkv");
+        assert_eq!(safe_name("../../evil.mkv"), "evil.mkv");
+        assert_eq!(safe_name("C:\\Users\\x\\video.mkv"), "video.mkv");
+        assert_eq!(safe_name("CON"), "_CON");
+        assert_eq!(safe_name("nul.mkv"), "_nul.mkv");
+        assert_eq!(safe_name("ponto. "), "ponto");
+        assert_eq!(safe_name("   "), "arquivo");
+        assert_eq!(safe_name(".."), "arquivo");
+        assert_eq!(safe_name("a<b>c:d\"e|f?g*h.mkv"), "a_b_c_d_e_f_g_h.mkv");
+        let long = safe_name(&format!("{}.mkv", "a".repeat(400)));
+        assert!(long.ends_with(".mkv") && long.chars().count() <= 150, "{long}");
     }
 
     #[test]
