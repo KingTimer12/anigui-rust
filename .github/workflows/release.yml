@@ -12,53 +12,84 @@ env:
 
 jobs:
   windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            mpv: mpv-dev-lgpl-x86_64-20261122-git-c2a42f414f.7z
+            mpv_sha: 47540E48AF9918F044688CB178D9E89D348F4C11868AD67BCED3BC074ABFF8A9
+            inno_arch: x64
+            wix_platform: x64
+            wix_upgrade: 3C6C64B0-9E2F-4F0B-8A16-4E1D7B2A55C9
+            wix_component: B2D4E7F1-5C3A-4E8B-9F62-7A1C0D3B4E18
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            mpv: mpv-dev-lgpl-aarch64-20261122-git-c2a42f414f.7z
+            mpv_sha: F57735BB1FE2E2F770803FD1C09015638D787765C3863967A2212039F9ED8ECB
+            inno_arch: arm64
+            wix_platform: arm64
+            wix_upgrade: 5E7A2B93-4C1D-4F68-A0B7-2D9C8E14F3C2
+            wix_component: C4A1E8B7-62D3-4F19-8B04-5A9E2C7D1F63
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktopApp
+          key: ${{ matrix.arch }}
       - name: Version
         shell: pwsh
         run: $V = ($env:GITHUB_REF_NAME.TrimStart("v") -split "-")[0]; echo "VERSION=$V" >> $env:GITHUB_ENV
+      - name: Cross tools ARM64
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products * -property installationPath
+          $msvc = Get-ChildItem "$root\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $bin = Join-Path $msvc.FullName "bin\Hostx64\arm64"
+          if (-not (Test-Path "$bin\cl.exe")) { throw "cl.exe arm64 nao encontrado em $bin" }
+          Add-Content $env:GITHUB_PATH $bin
       - name: Build
-        run: cargo build --release --manifest-path desktopApp/Cargo.toml
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path desktopApp/Cargo.toml
       - name: libmpv (LGPL)
         shell: pwsh
         run: |
-          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-19-b7339522cd/mpv-dev-lgpl-x86_64-20261119-git-b7339522cd.7z"
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-22-c2a42f414f/${{ matrix.mpv }}"
           Invoke-WebRequest -Uri $url -OutFile mpv.7z
           $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash
-          if ($hash -ne "C48D6D4C689669DE054A8C1BE9B795D951AA14E45CB0330B1C9146E541CED5E8") {
-            throw "hash do libmpv nao confere: $hash"
-          }
+          if ($hash -ne "${{ matrix.mpv_sha }}") { throw "hash do libmpv nao confere: $hash" }
           7z x mpv.7z -ompv -y | Out-Null
-          Copy-Item desktopApp\target\release\anigui-desktop.exe AniGUI-rust.exe
+          Copy-Item "desktopApp\target\${{ matrix.target }}\release\anigui-desktop.exe" AniGUI-rust.exe
           Copy-Item mpv\libmpv-2.dll libmpv-2.dll
       - name: Zip portatil
         shell: pwsh
-        run: Compress-Archive -Path AniGUI-rust.exe,libmpv-2.dll,THIRD-PARTY.md -DestinationPath AniGUI-rust-windows-x64.zip -Force
+        run: Compress-Archive -Path AniGUI-rust.exe,libmpv-2.dll,THIRD-PARTY.md -DestinationPath "AniGUI-rust-windows-${{ matrix.arch }}.zip" -Force
       - name: Instalador (Inno Setup)
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD" packaging\windows\anigui.iss
-          Copy-Item packaging\windows\Output\AniGUI-rust-windows-x64-setup.exe . -Force
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" "/DSuffix=${{ matrix.arch }}" "/DArch=${{ matrix.inno_arch }}" "/DSourceDir=$PWD" packaging\windows\anigui.iss
+          Copy-Item "packaging\windows\Output\AniGUI-rust-windows-${{ matrix.arch }}-setup.exe" . -Force
       - name: MSI (WiX)
         shell: pwsh
         run: |
           choco install wixtoolset --version=3.14.1 -y --no-progress
           $wix = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
-          & "$wix\candle.exe" "-dVERSION=$env:VERSION" -out anigui.wixobj packaging\windows\anigui.wxs
-          & "$wix\light.exe" -out AniGUI-rust-windows-x64.msi anigui.wixobj
+          & "$wix\candle.exe" "-dVERSION=$env:VERSION" "-dPLATFORM=${{ matrix.wix_platform }}" "-dUPGRADE=${{ matrix.wix_upgrade }}" "-dCOMPONENT=${{ matrix.wix_component }}" -out anigui.wixobj packaging\windows\anigui.wxs
+          & "$wix\light.exe" -out "AniGUI-rust-windows-${{ matrix.arch }}.msi" anigui.wixobj
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
+          name: windows-${{ matrix.arch }}
           path: |
-            AniGUI-rust-windows-x64.zip
-            AniGUI-rust-windows-x64-setup.exe
-            AniGUI-rust-windows-x64.msi
+            AniGUI-rust-windows-${{ matrix.arch }}.zip
+            AniGUI-rust-windows-${{ matrix.arch }}-setup.exe
+            AniGUI-rust-windows-${{ matrix.arch }}.msi
           if-no-files-found: error
 
   linux:

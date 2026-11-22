@@ -29,6 +29,7 @@ Na [release mais recente](https://github.com/SouBryan/anigui-rust/releases/lates
 | Windows 10/11 x64 | `AniGUI-rust-windows-x64-setup.exe` | instalador (menu iniciar, atalho, desinstalador) |
 | Windows 10/11 x64 | `AniGUI-rust-windows-x64.msi` | instalador para quem distribui por GPO/Intune |
 | Windows 10/11 x64 | `AniGUI-rust-windows-x64.zip` | portátil, extrair e rodar |
+| Windows 11 ARM64 | `AniGUI-rust-windows-arm64-setup.exe` | instalador ARM64; também tem `.zip` e `.msi` com o mesmo sufixo |
 | Linux | `AniGUI-rust-linux-x64.AppImage` | um arquivo só, roda em qualquer distro |
 | Debian/Ubuntu/Mint | `AniGUI-rust-linux-x64.deb` | instalado em `/usr/bin`, usa o libmpv da distro |
 | Fedora/openSUSE | `AniGUI-rust-linux-x64.rpm` | idem, pacote RPM |

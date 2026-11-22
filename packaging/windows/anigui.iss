@@ -1,14 +1,26 @@
-; Instalador do AniGUI (Inno Setup 6). Compilar com:
-;   iscc /DAppVersion=0.5.3 /DSourceDir=. anigui.iss
+; Instalador do AniGUI (Inno Setup 6.3+, que suporta arm64). Compilar com:
+;   iscc /DAppVersion=0.5.3 /DSuffix=x64 /DArch=x64 /DSourceDir=. anigui.iss
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "."
 #endif
+#ifndef Suffix
+  #define Suffix "x64"
+#endif
+#ifndef Arch
+  #define Arch "x64"
+#endif
+; AppId por arquitetura: x64 e arm64 podem conviver na mesma máquina.
+#if Arch == "arm64"
+  #define AppGuid "{{B7F1C0D2-3A4E-4B59-8C11-6D2E9F0A1B23}"
+#else
+  #define AppGuid "{{9A31B2C4-1F77-4C1E-9B0D-1C2A7E64F3A1}"
+#endif
 
 [Setup]
-AppId={{9A31B2C4-1F77-4C1E-9B0D-1C2A7E64F3A1}
+AppId={#AppGuid}
 AppName=AniGUI
 AppVersion={#AppVersion}
 AppPublisher=Bryan
@@ -16,12 +28,12 @@ AppPublisherURL=https://github.com/SouBryan/anigui-rust
 DefaultDirName={autopf}\AniGUI
 DefaultGroupName=AniGUI
 UninstallDisplayIcon={app}\AniGUI-rust.exe
-OutputBaseFilename=AniGUI-rust-windows-x64-setup
+OutputBaseFilename=AniGUI-rust-windows-{#Suffix}-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#Arch}
+ArchitecturesInstallIn64BitMode={#Arch}
 LicenseFile={#SourceDir}\THIRD-PARTY.md
 
 [Languages]
