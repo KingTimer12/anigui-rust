@@ -75,7 +75,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxi-dev libxcursor-dev \
             libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config xvfb libfuse2
       - name: Build
         run: cargo build --release --manifest-path desktopApp/Cargo.toml
@@ -137,7 +137,7 @@ jobs:
             "Section: video" \
             "Priority: optional" \
             "Architecture: amd64" \
-            "Depends: libmpv2 | libmpv1, libxkbcommon0, libgl1" \
+            "Depends: libmpv2 | libmpv1, libxkbcommon0, libxkbcommon-x11-0, libgl1" \
             "Maintainer: Bryan <https://github.com/SouBryan/anigui-rust>" \
             "Description: Cliente desktop do acervo Anitsu Cloud" \
             " Navegacao por pastas, catalogo com capas, downloads com retomada," \
