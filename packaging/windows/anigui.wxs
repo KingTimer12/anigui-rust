@@ -30,6 +30,7 @@
             </File>
             <File Id="MpvDll" Source="libmpv-2.dll" />
             <File Id="ThirdParty" Source="THIRD-PARTY.md" />
+            <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
           </Component>
         </Directory>
       </Directory>

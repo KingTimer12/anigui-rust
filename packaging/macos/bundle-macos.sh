@@ -20,7 +20,7 @@ sed "s/__VERSION__/$VERSION/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
 # Ícone .icns a partir do PNG do projeto.
 ICONSET="$(mktemp -d)/anigui.iconset"
 mkdir -p "$ICONSET"
-for size in 16 32 64 128 256 512; do
+for size in 16 32 128 256 512; do
   sips -z $size $size "$ROOT/desktopApp/assets/anigui.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
   sips -z $((size * 2)) $((size * 2)) "$ROOT/desktopApp/assets/anigui.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
 done
