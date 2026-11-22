@@ -1,0 +1,6 @@
+#!/bin/sh
+# AppRun do AppImage: aponta as libs do pacote antes das do sistema.
+HERE="$(dirname "$(readlink -f "$0")")"
+LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+exec "$HERE/usr/bin/anigui-desktop" "$@"

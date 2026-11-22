@@ -7,6 +7,9 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -16,27 +19,238 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktopApp
+      - name: Version
+        shell: pwsh
+        run: $V = ($env:GITHUB_REF_NAME.TrimStart("v") -split "-")[0]; echo "VERSION=$V" >> $env:GITHUB_ENV
       - name: Build
         run: cargo build --release --manifest-path desktopApp/Cargo.toml
-      - name: Fetch libmpv (LGPL)
+      - name: libmpv (LGPL)
         shell: pwsh
         run: |
           $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-19-b7339522cd/mpv-dev-lgpl-x86_64-20261119-git-b7339522cd.7z"
           Invoke-WebRequest -Uri $url -OutFile mpv.7z
           $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash
           if ($hash -ne "C48D6D4C689669DE054A8C1BE9B795D951AA14E45CB0330B1C9146E541CED5E8") {
-            throw "hash do libmpv não confere: $hash"
+            throw "hash do libmpv nao confere: $hash"
           }
           7z x mpv.7z -ompv -y | Out-Null
-      - name: Package
-        shell: pwsh
-        run: |
           Copy-Item desktopApp\target\release\anigui-desktop.exe AniGUI-rust.exe
           Copy-Item mpv\libmpv-2.dll libmpv-2.dll
-          Compress-Archive -Path AniGUI-rust.exe,libmpv-2.dll,THIRD-PARTY.md -DestinationPath AniGUI-rust-windows-x64.zip -Force
-      - name: Release
-        uses: softprops/action-gh-release@v2
+      - name: Zip portatil
+        shell: pwsh
+        run: Compress-Archive -Path AniGUI-rust.exe,libmpv-2.dll,THIRD-PARTY.md -DestinationPath AniGUI-rust-windows-x64.zip -Force
+      - name: Instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD" packaging\windows\anigui.iss
+          Copy-Item packaging\windows\Output\AniGUI-rust-windows-x64-setup.exe . -Force
+      - name: MSI (WiX)
+        shell: pwsh
+        run: |
+          choco install wixtoolset --version=3.14.1 -y --no-progress
+          $wix = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
+          & "$wix\candle.exe" "-dVERSION=$env:VERSION" -out anigui.wixobj packaging\windows\anigui.wxs
+          & "$wix\light.exe" -out AniGUI-rust-windows-x64.msi anigui.wixobj
+      - uses: actions/upload-artifact@v4
         with:
-          files: AniGUI-rust-windows-x64.zip
+          name: windows
+          path: |
+            AniGUI-rust-windows-x64.zip
+            AniGUI-rust-windows-x64-setup.exe
+            AniGUI-rust-windows-x64.msi
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktopApp
+      - name: Version
+        run: V=${GITHUB_REF_NAME#v}; echo "VERSION=${V%%-*}" >> $GITHUB_ENV
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev \
+            libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config xvfb libfuse2
+      - name: Build
+        run: cargo build --release --manifest-path desktopApp/Cargo.toml
+      - name: libmpv do distro
+        run: |
+          mkdir -p mpvpkg && cd mpvpkg
+          apt-get download libmpv1 || apt-get download libmpv2
+          dpkg-deb -x ./*.deb root
+          cp "$(find root -name 'libmpv.so.*' -type f | head -1)" ../libmpv.so
+          cd .. && ls -l libmpv.so
+      - name: .AppDir (libmpv + deps)
+        run: |
+          APPDIR="$PWD/AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/applications"
+          mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          cp desktopApp/target/release/anigui-desktop "$APPDIR/usr/bin/"
+          cp libmpv.so "$APPDIR/usr/lib/"
+          ldd libmpv.so desktopApp/target/release/anigui-desktop | awk '{print $3}' | grep -E '^/' | sort -u | while read -r dep; do
+            case "$dep" in
+              */libc.so*|*/libm.so*|*/libdl.so*|*/libpthread.so*|*/librt.so*|*/ld-linux*|*/libgcc_s.so*|*/libstdc++.so*) continue ;;
+            esac
+            cp -n "$dep" "$APPDIR/usr/lib/" 2>/dev/null || true
+          done
+          cp packaging/linux/AppRun "$APPDIR/AppRun" && chmod +x "$APPDIR/AppRun"
+          cp packaging/linux/anigui.desktop "$APPDIR/anigui.desktop"
+          cp packaging/linux/anigui.desktop "$APPDIR/usr/share/applications/"
+          cp desktopApp/assets/anigui.png "$APPDIR/anigui.png"
+          cp desktopApp/assets/anigui.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/anigui.png"
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir AniGUI-rust-linux-x64.AppImage
+      - name: tar.gz portatil
+        run: |
+          mkdir -p port/aniGUI/lib
+          cp desktopApp/target/release/anigui-desktop port/aniGUI/
+          cp AppDir/usr/lib/* port/aniGUI/lib/
+          cp THIRD-PARTY.md port/aniGUI/
+          cat > port/aniGUI/anigui <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH
+          exec "$HERE/anigui-desktop" "$@"
+          EOF
+          chmod +x port/aniGUI/anigui port/aniGUI/anigui-desktop
+          tar -czf AniGUI-rust-linux-x64.tar.gz -C port aniGUI
+      - name: .deb
+        run: |
+          mkdir -p stage/DEBIAN stage/usr/bin stage/usr/lib/anigui
+          mkdir -p stage/usr/share/applications stage/usr/share/icons/hicolor/256x256/apps
+          cp desktopApp/target/release/anigui-desktop stage/usr/lib/anigui/
+          cp packaging/linux/anigui stage/usr/bin/anigui
+          chmod +x stage/usr/bin/anigui stage/usr/lib/anigui/anigui-desktop
+          cp packaging/linux/anigui.desktop stage/usr/share/applications/
+          cp desktopApp/assets/anigui.png stage/usr/share/icons/hicolor/256x256/apps/anigui.png
+          printf '%s\n' \
+            "Package: anigui" \
+            "Version: $VERSION" \
+            "Section: video" \
+            "Priority: optional" \
+            "Architecture: amd64" \
+            "Depends: libmpv2 | libmpv1, libxkbcommon0, libgl1" \
+            "Maintainer: Bryan <https://github.com/SouBryan/anigui-rust>" \
+            "Description: Cliente desktop do acervo Anitsu Cloud" \
+            " Navegacao por pastas, catalogo com capas, downloads com retomada," \
+            " playlists e player embutido via libmpv." \
+            > stage/DEBIAN/control
+          dpkg-deb --build --root-owner-group stage AniGUI-rust-linux-x64.deb
+      - name: Smoke (xvfb, informativo)
+        run: |
+          xvfb-run -a -s "-screen 0 1280x900x24" ./desktopApp/target/release/anigui-desktop --smoke \
+            || echo "aviso: smoke sem GL no runner; build segue"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            AniGUI-rust-linux-x64.tar.gz
+            AniGUI-rust-linux-x64.deb
+            AniGUI-rust-linux-x64.AppImage
+            desktopApp/target/release/anigui-desktop
+          if-no-files-found: error
+
+  rpm:
+    runs-on: ubuntu-22.04
+    needs: [linux]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: linux
+      - name: Version
+        run: V=${GITHUB_REF_NAME#v}; echo "VERSION=${V%%-*}" >> $GITHUB_ENV
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: .rpm
+        run: |
+          STAGE="$PWD/stage"
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/anigui"
+          mkdir -p "$STAGE/usr/share/applications" "$STAGE/usr/share/icons/hicolor/256x256/apps"
+          cp linux/desktopApp/target/release/anigui-desktop "$STAGE/usr/lib/anigui/"
+          cp packaging/linux/anigui "$STAGE/usr/bin/anigui"
+          chmod +x "$STAGE/usr/bin/anigui" "$STAGE/usr/lib/anigui/anigui-desktop"
+          cp packaging/linux/anigui.desktop "$STAGE/usr/share/applications/"
+          cp desktopApp/assets/anigui.png "$STAGE/usr/share/icons/hicolor/256x256/apps/anigui.png"
+          mkdir -p rpmbuild
+          rpmbuild --define "_topdir $PWD/rpmbuild" --define "stage $STAGE" --define "version $VERSION" \
+            -bb packaging/linux/anigui.spec
+          find rpmbuild/RPMS -name "*.rpm" -exec cp {} AniGUI-rust-linux-x64.rpm \;
+          ls -l AniGUI-rust-linux-x64.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: AniGUI-rust-linux-x64.rpm
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-13
+            arch: x64
+          - runner: macos-14
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktopApp
+      - name: Version
+        run: V=${GITHUB_REF_NAME#v}; echo "VERSION=${V%%-*}" >> $GITHUB_ENV
+      - name: Build
+        run: cargo build --release --manifest-path desktopApp/Cargo.toml
+      - name: libmpv (Homebrew)
+        run: brew install mpv
+      - name: Bundle .app
+        run: |
+          chmod +x packaging/macos/bundle-macos.sh
+          packaging/macos/bundle-macos.sh desktopApp/target/release/anigui-desktop "$VERSION" "$PWD/dist/AniGUI.app"
+      - name: Pacotes
+        run: |
+          tar -czf "AniGUI-rust-macos-${{ matrix.arch }}.app.tar.gz" -C dist AniGUI.app
+          mkdir -p dmg && cp -R dist/AniGUI.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname AniGUI -srcfolder dmg -ov -format UDZO \
+            "AniGUI-rust-macos-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            AniGUI-rust-macos-${{ matrix.arch }}.app.tar.gz
+            AniGUI-rust-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [windows, linux, rpm, macos]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
           fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
           generate_release_notes: true
+          body: |
+            **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`. Todos levam o `libmpv-2.dll` junto.
+
+            **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.
+
+            **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.

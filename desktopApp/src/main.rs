@@ -4530,34 +4530,38 @@ fn draw_cover(p: &egui::Painter, tex: &egui::TextureHandle, rect: Rect) {
     p.image(tex.id(), rect, uv, WHITE());
 }
 
+/// `OPENFILENAMEW` do Win32, campo por campo (152 bytes em x64).
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: u32,
+    hwnd_owner: *mut core::ffi::c_void,
+    instance: *mut core::ffi::c_void,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    def_ext: *const u16,
+    custom_data: usize,
+    hook: *mut core::ffi::c_void,
+    template_name: *const u16,
+    reserved: *mut core::ffi::c_void,
+    reserved2: u32,
+    flags_ex: u32,
+}
+
 /// Diálogo nativo de arquivo (comdlg32), sem dependência nova.
 #[cfg(target_os = "windows")]
 fn pick_image() -> Option<std::path::PathBuf> {
-    #[repr(C)]
-    struct OpenFileNameW {
-        struct_size: u32,
-        hwnd_owner: *mut core::ffi::c_void,
-        instance: *mut core::ffi::c_void,
-        filter: *const u16,
-        custom_filter: *mut u16,
-        max_custom_filter: u32,
-        filter_index: u32,
-        file: *mut u16,
-        max_file: u32,
-        file_title: *mut u16,
-        max_file_title: u32,
-        initial_dir: *const u16,
-        title: *const u16,
-        flags: u32,
-        file_offset: u16,
-        file_extension: u16,
-        def_ext: *const u16,
-        hook: *mut core::ffi::c_void,
-        custom_data: usize,
-        reserved: *mut core::ffi::c_void,
-        reserved2: u32,
-        flags_ex: u32,
-    }
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
@@ -4589,13 +4593,14 @@ fn pick_image() -> Option<std::path::PathBuf> {
         file_offset: 0,
         file_extension: 0,
         def_ext: std::ptr::null(),
-        hook: std::ptr::null_mut(),
         custom_data: 0,
+        hook: std::ptr::null_mut(),
+        template_name: std::ptr::null(),
         reserved: std::ptr::null_mut(),
         reserved2: 0,
         flags_ex: 0,
     };
-    // SAFETY: struct layout espelha OPENFILENAMEW e os buffers vivem até o retorno da chamada.
+    // SAFETY: layout e ordem dos campos espelham OPENFILENAMEW; os buffers vivem até o retorno.
     if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
         return None;
     }
@@ -4603,9 +4608,31 @@ fn pick_image() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(String::from_utf16_lossy(&file[..len])))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn pick_image() -> Option<std::path::PathBuf> {
-    None
+    let script = r#"POSIX path of (choose file with prompt "Escolher capa" of type {"public.png","public.jpeg"})"#;
+    let out = std::process::Command::new("osascript").args(["-e", script]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_image() -> Option<std::path::PathBuf> {
+    let zenity = std::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Escolher capa", "--file-filter=Imagens | *.png *.jpg *.jpeg"])
+        .output();
+    let out = match zenity {
+        Ok(o) if o.status.success() => o,
+        _ => std::process::Command::new("kdialog")
+            .args(["--title", "Escolher capa", "--getopenfilename", "", "*.png *.jpg *.jpeg"])
+            .output()
+            .ok()?,
+    };
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
 }
 
 fn decode_avatar(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
@@ -4990,6 +5017,19 @@ mod tests {
         names.sort_by(|a, b| natural_cmp(a, b));
         // O espaço ordena antes do ponto, então a variação "(2)" vem logo depois do episódio 2.
         assert_eq!(names, ["ep 1.mkv", "Ep 2 (2).mkv", "Ep 2.mkv", "Ep 10.mkv"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn openfilenamew_matches_win32_layout() {
+        // Layout errado aqui faz GetOpenFileNameW falhar na hora (CDERR_STRUCTSIZE).
+        assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
+        assert_eq!(std::mem::offset_of!(OpenFileNameW, custom_data), 112);
+        assert_eq!(std::mem::offset_of!(OpenFileNameW, hook), 120);
+        assert_eq!(std::mem::offset_of!(OpenFileNameW, template_name), 128);
+        assert_eq!(std::mem::offset_of!(OpenFileNameW, reserved), 136);
+        assert_eq!(std::mem::offset_of!(OpenFileNameW, reserved2), 144);
+        assert_eq!(std::mem::offset_of!(OpenFileNameW, flags_ex), 148);
     }
 
     #[test]

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Wrapper instalado em /usr/bin/anigui pelos pacotes .deb/.rpm.
+LD_LIBRARY_PATH="/usr/lib/anigui${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+exec /usr/lib/anigui/anigui-desktop "$@"

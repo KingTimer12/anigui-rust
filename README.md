@@ -20,11 +20,30 @@ Projeto independente e não oficial, sem vínculo com o Anitsu ou o Discord.
 
 ![Playlist](docs/playlist.png)
 
+## Baixar
+
+Na [release mais recente](https://github.com/SouBryan/anigui-rust/releases/latest):
+
+| Sistema | Arquivo | O que é |
+| --- | --- | --- |
+| Windows 10/11 x64 | `AniGUI-rust-windows-x64-setup.exe` | instalador (menu iniciar, atalho, desinstalador) |
+| Windows 10/11 x64 | `AniGUI-rust-windows-x64.msi` | instalador para quem distribui por GPO/Intune |
+| Windows 10/11 x64 | `AniGUI-rust-windows-x64.zip` | portátil, extrair e rodar |
+| Linux | `AniGUI-rust-linux-x64.AppImage` | um arquivo só, roda em qualquer distro |
+| Debian/Ubuntu/Mint | `AniGUI-rust-linux-x64.deb` | instalado em `/usr/bin`, usa o libmpv da distro |
+| Fedora/openSUSE | `AniGUI-rust-linux-x64.rpm` | idem, pacote RPM |
+| Linux | `AniGUI-rust-linux-x64.tar.gz` | portátil com libmpv junto |
+| macOS Intel | `AniGUI-rust-macos-x64.dmg` | arrastar para Applications |
+| macOS Apple Silicon | `AniGUI-rust-macos-arm64.dmg` | arrastar para Applications |
+
+Windows, AppImage, tar.gz e macOS já vão com o libmpv embutido. Os pacotes `.deb`/`.rpm` dependem do libmpv da própria distro (é o jeito certo de atualizar junto com o sistema).
+
+No macOS o app não é assinado: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`. O player embutido (libmpv via OpenGL) ainda não funciona no macOS; lá use **mpv** ou **VLC** externo nas configurações.
+
 ## Requisitos
 
-- Windows 10 ou 11, 64 bits.
-- [Rust](https://rustup.rs) estável, toolchain MSVC.
-- Build Tools do Visual Studio com "Desenvolvimento para desktop com C++".
+- Windows 10/11 x64, macOS 11+ (Intel ou Apple Silicon) ou Linux x64 (X11 ou Wayland).
+- [Rust](https://rustup.rs) estável. No Windows, toolchain MSVC com Build Tools do Visual Studio ("Desenvolvimento para desktop com C++"); no Linux, `libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev`; no macOS, Xcode Command Line Tools.
 - Uma conta no Anitsu.
 
 ## Como compilar
@@ -43,9 +62,9 @@ cargo run --manifest-path desktopApp/Cargo.toml
 
 ### Player embutido
 
-O player precisa do `libmpv-2.dll` (build LGPL) na mesma pasta do executável. O zip da [release](https://github.com/SouBryan/anigui-rust/releases/latest) já traz os dois juntos; quem compila do código baixa o dll no [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) e copia para `desktopApp\target\release\`.
+O player precisa do libmpv: no Windows o `libmpv-2.dll` (build LGPL) na mesma pasta do executável, no Linux `libmpv.so.2`/`.1`, no macOS `libmpv.2.dylib`. Os pacotes da [release](https://github.com/SouBryan/anigui-rust/releases/latest) já trazem a biblioteca (ou dependem do pacote da distro); quem compila do código baixa o dll no [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) e copia para `desktopApp\target\release\`. O caminho também pode ser forçado pela variável `ANIGUI_LIBMPV`.
 
-Sem o dll o app abre, mas só os players externos funcionam.
+Sem a biblioteca o app abre, mas só os players externos funcionam.
 
 ### Primeiro uso
 

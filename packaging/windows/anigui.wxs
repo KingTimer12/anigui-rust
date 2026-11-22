@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- MSI do AniGUI (WiX Toolset 3.14). Compilar com:
+     candle -dVERSION=0.5.3 anigui.wxs && light anigui.wixobj -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="AniGUI"
+           Language="1046"
+           Codepage="1252"
+           Version="$(var.VERSION)"
+           Manufacturer="Bryan"
+           UpgradeCode="3C6C64B0-9E2F-4F0B-8A16-4E1D7B2A55C9">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="Cliente desktop do acervo Anitsu Cloud" />
+    <MajorUpgrade DowngradeErrorMessage="Uma versão mais nova do AniGUI já está instalada." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="AniGUI">
+          <Component Id="AppFiles" Guid="B2D4E7F1-5C3A-4E8B-9F62-7A1C0D3B4E18" Win64="yes">
+            <File Id="AppExe" Source="AniGUI-rust.exe" KeyPath="yes">
+              <Shortcut Id="StartMenuShortcut"
+                        Directory="ProgramMenuDir"
+                        Name="AniGUI"
+                        WorkingDirectory="INSTALLFOLDER"
+                        Advertise="yes" />
+            </File>
+            <File Id="MpvDll" Source="libmpv-2.dll" />
+            <File Id="ThirdParty" Source="THIRD-PARTY.md" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ProgramMenuDir" Name="AniGUI" />
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="AniGUI" Level="1">
+      <ComponentRef Id="AppFiles" />
+    </Feature>
+  </Product>
+</Wix>

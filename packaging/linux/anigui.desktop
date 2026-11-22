@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AniGUI
+Comment=Cliente desktop do acervo Anitsu Cloud
+Exec=anigui
+Icon=anigui
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=anitsu;anime;mpv;
+StartupWMClass=AniGUI

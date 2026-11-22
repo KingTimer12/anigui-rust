@@ -61,25 +61,51 @@ fn api() -> Result<&'static Api, String> {
     API.get_or_init(|| unsafe { load() }).as_ref().map_err(Clone::clone)
 }
 
+#[cfg(target_os = "windows")]
+const LIB_NAMES: &[&str] = &["libmpv-2.dll"];
+#[cfg(target_os = "macos")]
+const LIB_NAMES: &[&str] = &["libmpv.2.dylib", "libmpv.dylib"];
+#[cfg(all(unix, not(target_os = "macos")))]
+const LIB_NAMES: &[&str] = &["libmpv.so.2", "libmpv.so.1", "libmpv.so"];
+
 unsafe fn load() -> Result<Api, String> {
-    let path = std::env::var("ANIGUI_LIBMPV").unwrap_or_else(|_| {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("libmpv-2.dll")))
-            .filter(|p| p.exists());
-        exe_dir
-            .or_else(|| {
-                let vendor = std::path::Path::new("desktopApp/vendor/libmpv-2.dll");
-                vendor.exists().then(|| vendor.to_path_buf())
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from("libmpv-2.dll"))
-            .display()
-            .to_string()
-    });
-    let lib: &'static libloading::Library =
-        Box::leak(Box::new(unsafe { libloading::Library::new(&path) }.map_err(|e| {
-            format!("libmpv não encontrado em {path}: {e}")
-        })?));
+    let mut tried: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("ANIGUI_LIBMPV") {
+        tried.push(std::path::PathBuf::from(custom));
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    for name in LIB_NAMES {
+        if let Some(dir) = &exe_dir {
+            tried.push(dir.join(name));
+            #[cfg(target_os = "macos")]
+            tried.push(dir.join("../Frameworks").join(name));
+        }
+        tried.push(std::path::Path::new("desktopApp/vendor").join(name));
+    }
+    let mut last = String::new();
+    for cand in &tried {
+        if !cand.exists() {
+            continue;
+        }
+        match unsafe { libloading::Library::new(cand) } {
+            Ok(lib) => return build_api(lib),
+            Err(e) => last = format!("{}: {e}", cand.display()),
+        }
+    }
+    // Último recurso: deixa o loader do sistema procurar (pacote do distro/brew).
+    for name in LIB_NAMES {
+        if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+            return build_api(lib);
+        }
+    }
+    Err(format!(
+        "libmpv não encontrado ({}). Instale o pacote mpv/libmpv ou defina ANIGUI_LIBMPV. {last}",
+        LIB_NAMES.join(", ")
+    ))
+}
+
+fn build_api(lib: libloading::Library) -> Result<Api, String> {
+    let lib: &'static libloading::Library = Box::leak(Box::new(lib));
     let get = |name: &str| -> Result<*const c_void, String> {
         unsafe {
             lib.get::<*const c_void>(name.as_bytes())
@@ -574,7 +600,33 @@ fn resolve_gl(name: &str) -> *mut c_void {
     std::ptr::null_mut()
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: GLX (X11) ou EGL (Wayland), do mesmo libGL/libEGL que o egui já usa.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_gl(name: &str) -> *mut c_void {
+    use std::sync::OnceLock;
+    type Getter = unsafe extern "C" fn(*const u8) -> *mut c_void;
+    static GETTER: OnceLock<Option<Getter>> = OnceLock::new();
+    let Some(getter) = *GETTER.get_or_init(|| unsafe {
+        for lib in ["libGL.so.1", "libEGL.so.1"] {
+            let Ok(lib) = libloading::Library::new(lib) else { continue };
+            let lib: &'static libloading::Library = Box::leak(Box::new(lib));
+            for sym in ["glXGetProcAddressARB", "eglGetProcAddress"] {
+                if let Ok(f) = lib.get::<Getter>(sym.as_bytes()) {
+                    return Some(*f);
+                }
+            }
+        }
+        None
+    }) else {
+        return std::ptr::null_mut();
+    };
+    let cname = format!("{name}\0");
+    unsafe { getter(cname.as_ptr()) }
+}
+
+/// macOS: o render API do mpv exige CGLContextObj, que o eframe não expõe.
+/// Sem ele o player embutido não renderiza; no macOS use mpv/VLC externo.
+#[cfg(target_os = "macos")]
 fn resolve_gl(_name: &str) -> *mut c_void {
     std::ptr::null_mut()
 }
