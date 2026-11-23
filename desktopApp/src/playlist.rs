@@ -73,6 +73,11 @@ impl Store {
             }
         }
     }
+
+    /// Apaga a playlist inteira; nenhum arquivo baixado é tocado.
+    pub fn remove(&mut self, id: u64) {
+        self.playlists.retain(|p| p.id != id);
+    }
 }
 
 pub fn load() -> Store {
@@ -180,6 +185,19 @@ mod tests {
         store.add(id, vec![item("a/1.mkv"), item("a/2.mkv")]);
         store.remove_item(id, 0);
         assert_eq!(store.get(id).unwrap().items[0].path, "a/2.mkv");
+    }
+
+    #[test]
+    fn remove_deletes_only_the_chosen_playlist() {
+        let mut store = Store::default();
+        let keep = store.create("Fica");
+        let gone = store.create("Sai");
+        store.add(gone, vec![item("a/1.mkv")]);
+        store.remove(gone);
+        assert!(store.get(gone).is_none());
+        assert_eq!(store.get(keep).unwrap().name, "Fica");
+        store.remove(gone);
+        assert_eq!(store.playlists.len(), 1);
     }
 
     #[test]

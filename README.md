@@ -9,11 +9,11 @@ Projeto independente e não oficial, sem vínculo com o Anitsu ou o Discord.
 ## O que tem
 
 - **Acervo**: navegação por pastas, grade ou lista, favoritos e contador de pastas/arquivos.
-- **Playlists**: junte episódios de animes diferentes numa mesma fila e assista intercalado, sem cansar de uma série só. Na tela de pastas, "Adicionar pasta" manda todos os vídeos da pasta atual; com arquivos selecionados, "Adicionar à playlist" manda só eles; a playlist toca em ordem ou aleatória, com botão de anterior/próximo no player. Dá para renomear pelo lápis e trocar a capa: um anime da própria playlist (capa do catálogo) ou um PNG/JPG do computador, copiado para `%LOCALAPPDATA%\AniGUI\covers`.
+- **Playlists**: junte episódios de animes diferentes numa mesma fila e assista intercalado, sem cansar de uma série só. Na tela de pastas, "Adicionar pasta" manda todos os vídeos da pasta atual; com arquivos selecionados, "Adicionar à playlist" manda só eles; a playlist toca em ordem ou aleatória, com botão de anterior/próximo no player. Dá para renomear pelo lápis e trocar a capa: um anime da própria playlist (capa do catálogo) ou um PNG/JPG do computador, copiado para `%LOCALAPPDATA%\AniGUI\covers`. O **X** que aparece na playlist ao passar o mouse exclui a lista (nada baixado é apagado).
 - **Catálogo**: capas, ano, episódios e nota, com filtro A–Z e cards que abrem direto a pasta certa.
 - **Busca local**: tolera acento e pontuação, então `re:zero` acha `Re-Zero kara Hajimeru Isekai Seikatsu`.
-- **Downloads**: pausa e retomada por arquivo, downloads simultâneos e fila que continua depois de fechar o app.
-- **Player**: embutido (libmpv) com áudio, legendas, velocidade e tela cheia; ou MPV/VLC externos.
+- **Downloads**: clique simples no episódio toca no player; **duplo clique** baixa o episódio. Duplo clique numa pasta baixa a pasta inteira (subpastas preservadas, pede confirmação), e o botão direito tem "Baixar a pasta", "Baixar somente pastas", "Abrir pasta" e, no episódio, "Baixar episódio" e "Reproduzir no player". A fila roda de cima para baixo, com pausa e retomada por arquivo, downloads simultâneos e continuação depois de fechar o app; o ✓ no cabeçalho limpa os concluídos.
+- **Player**: embutido (libmpv) com áudio, legendas, velocidade e tela cheia; ou MPV/VLC externos. Ao terminar, passa sozinho para o próximo episódio da pasta ou da playlist.
 - **Configurações**: pasta de destino, threads por arquivo, downloads simultâneos, tema escuro/claro, player e caminhos.
 
 ![Catálogo](docs/catalogo.png)

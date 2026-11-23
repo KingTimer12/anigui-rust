@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- MSI do AniGUI (WiX Toolset 3.14). Compilar com:
-     candle -dVERSION=0.5.3 -dPLATFORM=x64 -dUPGRADE=<guid> anigui.wxs && light -out AniGUI-rust-windows-x64.msi anigui.wixobj -->
+     candle -dVERSION=0.5.4 -dPLATFORM=x64 -dUPGRADE=<guid> anigui.wxs && light -out AniGUI-rust-windows-x64.msi anigui.wixobj -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
            Name="AniGUI"

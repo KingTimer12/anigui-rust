@@ -280,6 +280,14 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           generate_release_notes: true
           body: |
+            **Novidades na 0.5.4**
+
+            - Clique simples no episódio abre o player; **duplo clique** baixa. Duplo clique numa pasta baixa a pasta inteira, com as subpastas e em ordem, pedindo confirmação.
+            - **Botão direito** no episódio: baixar agora ou reproduzir no player. Na pasta: baixar a pasta, baixar somente pastas ou abrir pasta.
+            - A fila baixa de cima para baixo, o ✓ no cabeçalho limpa os concluídos e o player passa sozinho para o próximo episódio.
+            - Excluir playlist pelo **X** na barra lateral, e corrigido o clique na barra A–Z do catálogo.
+            - Windows: o app não abre mais uma janela de terminal junto.
+
             **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`. Todos levam o `libmpv-2.dll` junto.
 
             **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.

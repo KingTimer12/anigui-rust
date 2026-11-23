@@ -1,6 +1,9 @@
 //! AniGUI desktop: layout legado (painéis, sidebar de árvore, favoritos, transferências e modais)
 //! e a mesma linguagem visual em toda a interface.
 
+// Release é app de janela: sem console, fechar um terminal não derruba o AniGUI.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod anitsu;
 mod auth;
 mod catalog;
@@ -60,7 +63,23 @@ enum Msg {
     CatalogProgress(usize, usize),
     CatalogReady(Vec<catalog::Entry>),
     CatalogFailed(String),
+    FolderPlan {
+        name: String,
+        dirs_only: bool,
+        dirs: Vec<String>,
+        files: Vec<(String, String, i64)>,
+    },
 }
+
+/// Alvo do menu de botão direito.
+#[derive(Clone)]
+enum CtxTarget {
+    File { remote: String, name: String, size: i64 },
+    Folder { path: String, name: String },
+}
+
+/// Tempo de espera antes de abrir o player, para um duplo clique (baixar) não tocar o episódio.
+const PLAY_CLICK_DELAY: f64 = 0.32;
 
 #[derive(Clone)]
 struct Job {
@@ -73,6 +92,7 @@ struct Job {
     waiting: bool,
     cancelled: bool,
     started: bool,
+    finished: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     pause: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -140,6 +160,20 @@ struct App {
     queue: Vec<playlist::Item>,
     queue_pos: usize,
     queue_eof_handled: bool,
+    /// Clique simples em episódio: (quando abrir, caminho remoto, título).
+    play_click: Option<(f64, String, String)>,
+    /// Pasta aberta por clique simples: (quando, caminho remoto, nome) — usado no duplo clique.
+    folder_click: Option<(f64, String, String)>,
+    /// Menu de botão direito: posição, alvo e quando abriu.
+    ctx_menu: Option<(Pos2, CtxTarget, f64)>,
+    /// Pasta aguardando confirmação de download (duplo clique).
+    folder_confirm: Option<(String, String)>,
+    /// Playlist aguardando confirmação de exclusão.
+    pl_delete: Option<u64>,
+    /// Pasta sendo mapeada na nuvem e quantos itens já foram vistos.
+    folder_plan: Option<String>,
+    plan_seen: Arc<std::sync::atomic::AtomicUsize>,
+    scan_rx: Option<Receiver<Msg>>,
     modal: Option<Modal>,
     profile_menu: bool,
     profile_anchor: Option<Rect>,
@@ -220,6 +254,14 @@ impl App {
             queue: Vec::new(),
             queue_pos: 0,
             queue_eof_handled: false,
+            play_click: None,
+            folder_click: None,
+            ctx_menu: None,
+            folder_confirm: None,
+            pl_delete: None,
+            folder_plan: None,
+            plan_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            scan_rx: None,
             modal: None,
             profile_menu: false,
             profile_anchor: None,
@@ -288,24 +330,59 @@ impl App {
             return;
         }
         let dest = unique_dest(&dir, &safe_name(&name));
-        let idx = {
-            let mut jobs = self.jobs.lock().unwrap();
-            jobs.push(Job {
-                name,
-                remote,
-                dest,
-                done: 0,
-                total: size.max(0) as u64,
-                error: None,
-                waiting: true,
-                cancelled: false,
-                started: false,
-                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            });
-            jobs.len() - 1
-        };
-        self.start_job(ctx, idx);
+        self.push_job(remote, name, dest, size);
+        self.pump_queue(ctx);
+    }
+
+    /// Entra na fila parado; quem inicia é `pump_queue`, na ordem da lista.
+    fn push_job(&mut self, remote: String, name: String, dest: std::path::PathBuf, size: i64) {
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.push(Job {
+            name,
+            remote,
+            dest,
+            done: 0,
+            total: size.max(0) as u64,
+            error: None,
+            waiting: true,
+            cancelled: false,
+            started: false,
+            finished: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+    }
+
+    /// Começa os jobs de cima para baixo, respeitando os downloads simultâneos.
+    fn pump_queue(&mut self, ctx: &egui::Context) {
+        let limit = self.settings.concurrency.max(1) as usize;
+        let mut start = Vec::new();
+        {
+            let Ok(jobs) = self.jobs.lock() else { return };
+            let mut running = jobs
+                .iter()
+                .filter(|j| j.started && !j.finished && !j.cancelled && j.error.is_none())
+                .count();
+            for (i, job) in jobs.iter().enumerate() {
+                if running >= limit {
+                    break;
+                }
+                // `pause` marcado = fila salva em disco esperando o "Retomar".
+                if job.started
+                    || job.finished
+                    || job.cancelled
+                    || job.error.is_some()
+                    || job.pause.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    continue;
+                }
+                start.push(i);
+                running += 1;
+            }
+        }
+        for i in start {
+            self.start_job(ctx, i);
+        }
     }
 
     /// Inicia (ou retoma) o download do job. A pausa em andamento só alterna o flag.
@@ -334,6 +411,10 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             acquire(&gate, settings.concurrency.max(1) as usize);
+            // Downloads de pasta gravam em subdiretórios que podem não existir.
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if let Ok(mut jobs) = jobs.lock() {
                 if let Some(job) = jobs.get_mut(idx) {
                     job.waiting = false;
@@ -377,6 +458,7 @@ impl App {
                     match result {
                         Ok(()) => {
                             job.done = job.total;
+                            job.finished = true;
                         }
                         Err(e) if e == "__cancelled__" => {
                             job.cancelled = true;
@@ -592,7 +674,7 @@ impl App {
             .lock()
             .map(|jobs| {
                 jobs.iter()
-                    .filter(|j| !j.cancelled && j.error.is_none() && !(j.total > 0 && j.done >= j.total))
+                    .filter(|j| !j.cancelled && j.error.is_none() && !j.finished)
                     .map(|j| QueueItem {
                         name: j.name.clone(),
                         remote: j.remote.clone(),
@@ -659,7 +741,15 @@ impl App {
         });
     }
 
+    /// Abre um episódio da pasta atual e deixa os vizinhos na fila, para o fim do ep puxar o próximo.
     fn open_player(&mut self, ctx: &egui::Context, remote: String, title: String) {
+        let items = self.folder_items();
+        if let Some(pos) = items.iter().position(|i| i.path == remote) {
+            self.queue = items;
+            self.queue_pos = pos;
+            self.play_queue_current(ctx);
+            return;
+        }
         self.queue.clear();
         self.queue_pos = 0;
         self.open_remote(ctx, remote, title);
@@ -677,9 +767,220 @@ impl App {
         self.open_player_url(ctx, remote_url(&remote), title, cookie);
     }
 
+    /// Abre o player quando a janela de duplo clique já passou (clique simples em episódio).
+    fn flush_play_click(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let Some((at, remote, title)) = self.play_click.clone() else { return };
+        if now < at {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            return;
+        }
+        self.play_click = None;
+        self.open_player(ctx, remote, title);
+    }
+
+    /// A pasta já abriu no primeiro clique, então o segundo clique cai na tela de carregamento:
+    /// qualquer clique logo depois de abrir a pasta conta como duplo clique nela.
+    fn check_folder_double(&mut self, ctx: &egui::Context) {
+        let Some((at, path, name)) = self.folder_click.clone() else { return };
+        if self.folder_confirm.is_some() {
+            self.folder_click = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if now - at > PLAY_CLICK_DELAY {
+            self.folder_click = None;
+            return;
+        }
+        // Só conta enquanto a pasta ainda está abrindo; depois disso um clique é um clique.
+        if matches!(self.phase, Phase::Loading) && is_folder_double(now - at, ctx.input(|i| i.pointer.any_click())) {
+            self.folder_click = None;
+            self.folder_confirm = Some((path, name));
+        }
+    }
+
+    /// Lê a árvore da pasta na nuvem em thread própria (uma request por subpasta).
+    fn start_folder_scan(&mut self, ctx: &egui::Context, root: String, name: String, dirs_only: bool) {
+        let Some(session) = self.session.clone() else { return };
+        self.plan_seen.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.folder_plan = Some(name.clone());
+        let seen = self.plan_seen.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.scan_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match session_client(session) {
+                Ok((_, client)) => match scan_folder(&client, &root, &seen) {
+                    Ok((dirs, files)) => Msg::FolderPlan { name, dirs_only, dirs, files },
+                    Err(e) => Msg::Failed(e),
+                },
+                Err(e) => Msg::Failed(e),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.scan_rx else { return };
+        match rx.try_recv() {
+            Ok(Msg::Failed(e)) => {
+                self.scan_rx = None;
+                self.folder_plan = None;
+                // O aviso do rodapé é o único lugar do app que mostra erro fora de modal.
+                self.player_error = Some(format!("não mapeou a pasta: {e}"));
+            }
+            Ok(msg) => {
+                self.scan_rx = None;
+                self.apply(ctx, msg);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.folder_plan = None;
+            }
+        }
+    }
+
+    /// Cria a árvore local e enfileira os vídeos mapeados, na ordem da nuvem.
+    fn queue_plan(&mut self, ctx: &egui::Context, name: String, dirs_only: bool, dirs: Vec<String>, files: Vec<(String, String, i64)>) {
+        let base = std::path::PathBuf::from(&self.settings.download_dir).join(safe_name(&name));
+        if let Err(e) = std::fs::create_dir_all(&base) {
+            self.settings_error = Some(format!("destino inválido: {e}"));
+            return;
+        }
+        for dir in &dirs {
+            let _ = std::fs::create_dir_all(base.join(local_rel(dir)));
+        }
+        if dirs_only {
+            return;
+        }
+        for (remote, rel, size) in files {
+            let dest = base.join(local_rel(&rel));
+            if dest.exists() {
+                continue;
+            }
+            let leaf = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
+            self.push_job(remote, leaf, dest, size);
+        }
+        self.pump_queue(ctx);
+    }
+
+    /// Menu de botão direito em episódio ou pasta.
+    fn ctx_menu_ui(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
+        let Some((pos, target, opened)) = self.ctx_menu.clone() else { return };
+        let rows: Vec<(&str, Icon)> = match &target {
+            CtxTarget::File { .. } => vec![("Baixar episódio", Icon::Download), ("Reproduzir no player", Icon::Play)],
+            CtxTarget::Folder { .. } => vec![
+                ("Baixar a pasta", Icon::Download),
+                ("Baixar somente pastas", Icon::Folder),
+                ("Abrir pasta", Icon::ChevronRight),
+            ],
+        };
+        let now = ui.input(|i| i.time);
+        let w = 236.0;
+        let row_h = 38.0;
+        let h = 8.0 + row_h * rows.len() as f32 + 8.0;
+        let panel = Rect::from_min_size(
+            pos2(
+                pos.x.min(full.right() - w - 8.0).max(full.left() + 8.0),
+                pos.y.min(full.bottom() - h - 8.0).max(full.top() + 8.0),
+            ),
+            vec2(w, h),
+        );
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let clicked = ui.input(|i| i.pointer.any_click());
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // O clique que abre o menu é o mesmo que o fecharia: só fecha depois desse frame.
+        if esc || (clicked && now - opened > 0.05 && pointer.map(|q| !panel.contains(q)).unwrap_or(true)) {
+            self.ctx_menu = None;
+            return;
+        }
+        p.rect_filled(panel.translate(vec2(0.0, 4.0)), CornerRadius::same(RADIUS_TABLE), SHADOW());
+        p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
+        p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
+        let mut pick = None;
+        for (i, (label, icon)) in rows.iter().enumerate() {
+            let row = Rect::from_min_size(
+                pos2(panel.left() + 8.0, panel.top() + 8.0 + i as f32 * row_h),
+                vec2(w - 16.0, row_h - 2.0),
+            );
+            let resp = ui.interact(row, ui.scope_id().with(("ctx-row", i)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(row, CornerRadius::same(6), SECONDARY_HALF());
+            }
+            icons::draw(
+                p,
+                Rect::from_center_size(pos2(row.left() + 16.0, row.center().y), vec2(14.0, 14.0)),
+                *icon,
+                if resp.hovered() { FOREGROUND() } else { MUTED() },
+                2.0,
+            );
+            text(p, pos2(row.left() + 34.0, row.center().y - 8.0), label, font(13.0, 500), FOREGROUND());
+            if resp.clicked() {
+                pick = Some(i);
+            }
+        }
+        let Some(i) = pick else { return };
+        self.ctx_menu = None;
+        match target {
+            CtxTarget::File { remote, name, size } => {
+                if i == 0 {
+                    self.start_download(ui.ctx(), remote, name, size);
+                } else {
+                    self.open_player(ui.ctx(), remote, name);
+                }
+            }
+            CtxTarget::Folder { path, name } => match i {
+                0 => self.start_folder_scan(ui.ctx(), path, name, false),
+                1 => self.start_folder_scan(ui.ctx(), path, name, true),
+                _ => self.go(ui.ctx(), path),
+            },
+        }
+    }
+
+    /// Confirmações: baixar pasta por duplo clique e excluir playlist.
+    fn pending_confirm(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
+        if let Some((path, name)) = self.folder_confirm.clone() {
+            let body = format!("«{name}» e todas as subpastas dentro dela. Só os vídeos; o que já existe é pulado.");
+            if let Some(ok) = confirm_card(ui, p, full, "Baixar a pasta?", &body, "Baixar") {
+                self.folder_confirm = None;
+                if ok {
+                    self.start_folder_scan(ui.ctx(), path, name, false);
+                }
+            }
+            return;
+        }
+        let Some(id) = self.pl_delete else { return };
+        let Some(pl) = self.playlists.get(id) else {
+            self.pl_delete = None;
+            return;
+        };
+        let body = format!(
+            "«{}» some com os {} episódios da lista. Nenhum arquivo baixado é apagado.",
+            pl.name,
+            pl.items.len()
+        );
+        if let Some(ok) = confirm_card(ui, p, full, "Excluir a playlist?", &body, "Excluir") {
+            self.pl_delete = None;
+            if ok {
+                self.playlists.remove(id);
+                if self.active_playlist == Some(id) {
+                    self.active_playlist = None;
+                }
+                if self.pl_target == Some(id) {
+                    self.pl_target = None;
+                }
+                self.save_playlists();
+            }
+        }
+    }
+
     fn save_playlists(&mut self) {
         if let Err(e) = playlist::save(&self.playlists) {
-            eprintln!("playlist: {e}");
+            if cfg!(debug_assertions) {
+                eprintln!("playlist: {e}");
+            }
         }
     }
 
@@ -1030,6 +1331,10 @@ impl App {
                 self.catalog_progress = None;
                 self.catalog_error = Some(e);
             }
+            Msg::FolderPlan { name, dirs_only, dirs, files } => {
+                self.folder_plan = None;
+                self.queue_plan(ctx, name, dirs_only, dirs, files);
+            }
         }
         ctx.request_repaint();
     }
@@ -1065,7 +1370,8 @@ impl App {
         let full = ui.max_rect();
         painter.rect_filled(full, CornerRadius::ZERO, BACKGROUND());
 
-        let has_overlay = self.show_connect_modal() || self.modal.is_some();
+        let has_overlay =
+            self.show_connect_modal() || self.modal.is_some() || self.folder_confirm.is_some() || self.pl_delete.is_some();
 
         let (browser_rect, transfer_rect) = if full.width() < 960.0 {
             let transfer_h = 200.0_f32.min((full.height() - 48.0) * 0.35).max(140.0);
@@ -1106,6 +1412,8 @@ impl App {
             self.other_modal(ui, &painter, full, modal);
         }
         self.player_overlay(ui, &painter, full);
+        self.pending_confirm(ui, &painter, full);
+        self.ctx_menu_ui(ui, &painter, full);
 
         if let Some(err) = self.player_error.clone() {
             let r = Rect::from_center_size(
@@ -1755,12 +2063,15 @@ impl App {
             );
         } else {
             let mut open = None;
+            let mut remove = None;
             for (i, pl) in self.playlists.playlists.iter().take(5).enumerate() {
                 let row = Rect::from_min_size(
                     pos2(pl_rect.left() + 8.0, pl_rect.top() + 38.0 + i as f32 * 34.0),
                     vec2(pl_rect.width() - 16.0, 32.0),
                 );
-                let resp = ui.interact(row, ui.scope_id().with(("pl-item", i)), Sense::click());
+                let del_rect = Rect::from_min_size(pos2(row.right() - 28.0, row.top() + 2.0), vec2(28.0, 28.0));
+                let hit = Rect::from_min_max(row.min, pos2(del_rect.left() - 2.0, row.bottom()));
+                let resp = ui.interact(hit, ui.scope_id().with(("pl-item", i)), Sense::click());
                 let active = self.active_playlist == Some(pl.id);
                 if active {
                     p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), PRIMARY_TEN());
@@ -1783,13 +2094,31 @@ impl App {
                 text(
                     p,
                     pos2(row.left() + 36.0, row.center().y - 8.0),
-                    &truncate(&pl.name, 24),
+                    &truncate(&pl.name, 20),
                     font(13.0, if active { 600 } else { 500 }),
                     if active { FOREGROUND() } else { MUTED() },
                 );
-                if resp.clicked() {
+                // Lixeira no hover da linha: excluir playlist (pede confirmação).
+                let del_resp = ui
+                    .interact(del_rect, ui.scope_id().with(("pl-rm", i)), Sense::click())
+                    .on_hover_text("Excluir playlist");
+                if resp.hovered() || del_resp.hovered() {
+                    icons::draw(
+                        p,
+                        Rect::from_center_size(del_rect.center(), vec2(12.0, 12.0)),
+                        Icon::X,
+                        if del_resp.hovered() { DESTRUCTIVE() } else { MUTED() },
+                        2.0,
+                    );
+                }
+                if del_resp.clicked() {
+                    remove = Some(pl.id);
+                } else if resp.clicked() {
                     open = Some(pl.id);
                 }
+            }
+            if let Some(id) = remove {
+                self.pl_delete = Some(id);
             }
             if let Some(id) = open {
                 self.open_playlist(id);
@@ -2581,7 +2910,8 @@ impl App {
                 continue;
             }
             self.ensure_cover(entry);
-            let resp = ui.interact(card, ui.scope_id().with(("catalog-card", entry.id, i)), Sense::click());
+            // Recorte no `clip`: card rolado para fora não pode roubar o clique da barra de letras.
+            let resp = ui.interact(card.intersect(clip), ui.scope_id().with(("catalog-card", entry.id, i)), Sense::click());
             let hovered = resp.hovered();
             cp.rect_filled(card, CornerRadius::same(RADIUS_CARD), if hovered { SECONDARY_HALF() } else { SURFACE() });
             cp.rect_stroke(
@@ -2654,7 +2984,8 @@ impl App {
         let p = &clipped;
         let mut navigate = None;
         let mut download = None;
-        let mut play = None;
+        let mut menu: Option<(Pos2, CtxTarget)> = None;
+        let now = ui.input(|i| i.time);
 
         for (i, entry) in files.iter().enumerate() {
             let row = i / cols;
@@ -2689,7 +3020,8 @@ impl App {
             } else {
                 card
             };
-            let resp = ui.interact(card_hit, ui.scope_id().with(("card", i)), Sense::click());
+            // Recorte no `clip`: card fora da área visível não pode roubar o clique do cabeçalho.
+            let resp = ui.interact(card_hit.intersect(clip), ui.scope_id().with(("card", i)), Sense::click());
 
             if check_clicked {
                 if is_selected {
@@ -2698,13 +3030,29 @@ impl App {
                     self.selected.insert(entry.name.clone());
                 }
             } else if resp.double_clicked() && !entry.is_directory {
-                play = Some((join_path(&self.path, &entry.name), entry.name.clone()));
+                // Duplo clique em episódio: baixar (e cancela o play do primeiro clique).
+                self.play_click = None;
+                download = Some((join_path(&self.path, &entry.name), entry.name.clone(), entry.size));
             } else if resp.clicked() {
+                let remote = join_path(&self.path, &entry.name);
                 if entry.is_directory {
-                    navigate = Some(join_path(&self.path, &entry.name));
+                    self.folder_click = Some((now, remote.clone(), entry.name.clone()));
+                    navigate = Some(remote);
                 } else {
-                    download = Some((join_path(&self.path, &entry.name), entry.name.clone(), entry.size));
+                    self.play_click = Some((now + PLAY_CLICK_DELAY, remote, entry.name.clone()));
                 }
+            }
+            if resp.secondary_clicked() {
+                let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(card.center());
+                let path = join_path(&self.path, &entry.name);
+                menu = Some((
+                    pos,
+                    if entry.is_directory {
+                        CtxTarget::Folder { path, name: entry.name.clone() }
+                    } else {
+                        CtxTarget::File { remote: path, name: entry.name.clone(), size: entry.size }
+                    },
+                ));
             }
 
             p.rect_filled(card.translate(vec2(0.0, 1.0)), CornerRadius::same(RADIUS_CARD), SHADOW());
@@ -2771,8 +3119,8 @@ impl App {
         if let Some((remote, name, size)) = download {
             self.start_download(ui.ctx(), remote, name, size);
         }
-        if let Some((remote, name)) = play {
-            self.open_player(ui.ctx(), remote, name);
+        if let Some((pos, target)) = menu {
+            self.ctx_menu = Some((pos, target, now));
         }
     }
 
@@ -2820,7 +3168,8 @@ impl App {
 
         let mut navigate = None;
         let mut download = None;
-        let mut play = None;
+        let mut menu: Option<(Pos2, CtxTarget)> = None;
+        let now = ui.input(|i| i.time);
 
         for (i, entry) in files.iter().enumerate() {
             let y = head.bottom() + i as f32 * 49.0;
@@ -2834,7 +3183,8 @@ impl App {
             let act_btn = Rect::from_min_size(pos2(row.right() - action_w + 16.0, row.center().y - 16.0), vec2(32.0, 32.0));
             let row_hit = Rect::from_min_max(pos2(chk_hit.right(), row.top()), pos2(act_btn.left(), row.bottom()));
 
-            let resp = ui.interact(row_hit, ui.scope_id().with(("row", i)), Sense::click());
+            // Recorte no `clip`: linha fora da área visível não pode roubar o clique do cabeçalho.
+            let resp = ui.interact(row_hit.intersect(clip), ui.scope_id().with(("row", i)), Sense::click());
             let hovered = ui.rect_contains_pointer(row);
             if hovered || is_selected {
                 p.rect_filled(row, CornerRadius::same(0), SECONDARY_HALF());
@@ -2882,14 +3232,39 @@ impl App {
             let act_tip = if entry.is_directory { "Abrir pasta" } else { "Baixar arquivo" };
             let act_resp = icon_button(ui, p, act_btn, ui.scope_id().with(("tbl-act", i)), act_icon, MUTED(), true, act_tip);
 
-            if resp.double_clicked() && !entry.is_directory {
-                play = Some((join_path(&self.path, &entry.name), entry.name.clone()));
-            } else if resp.clicked() || act_resp.clicked() {
+            if act_resp.clicked() {
+                // Botão de ação: baixar arquivo ou abrir pasta.
                 if entry.is_directory {
                     navigate = Some(join_path(&self.path, &entry.name));
                 } else {
                     download = Some((join_path(&self.path, &entry.name), entry.name.clone(), entry.size));
                 }
+            } else if resp.double_clicked() && !entry.is_directory {
+                self.play_click = None;
+                download = Some((join_path(&self.path, &entry.name), entry.name.clone(), entry.size));
+            } else if resp.clicked() {
+                let remote = join_path(&self.path, &entry.name);
+                if entry.is_directory {
+                    self.folder_click = Some((now, remote.clone(), entry.name.clone()));
+                    navigate = Some(remote);
+                } else {
+                    self.play_click = Some((now + PLAY_CLICK_DELAY, remote, entry.name.clone()));
+                }
+            }
+            if resp.secondary_clicked() {
+                let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(row.center());
+                menu = Some((
+                    pos,
+                    if entry.is_directory {
+                        CtxTarget::Folder { path: join_path(&self.path, &entry.name), name: entry.name.clone() }
+                    } else {
+                        CtxTarget::File {
+                            remote: join_path(&self.path, &entry.name),
+                            name: entry.name.clone(),
+                            size: entry.size,
+                        }
+                    },
+                ));
             }
         }
 
@@ -2899,8 +3274,8 @@ impl App {
         if let Some((remote, name, size)) = download {
             self.start_download(ui.ctx(), remote, name, size);
         }
-        if let Some((remote, name)) = play {
-            self.open_player(ui.ctx(), remote, name);
+        if let Some((pos, target)) = menu {
+            self.ctx_menu = Some((pos, target, now));
         }
     }
 
@@ -3433,6 +3808,27 @@ impl App {
         let any_paused = jobs_now.iter().any(|j| j.started && j.pause.load(std::sync::atomic::Ordering::Relaxed));
         let cancel_r = Rect::from_min_size(pos2(header.right() - 44.0, cy - 16.0), vec2(32.0, 32.0));
         let pause_r = Rect::from_min_size(pos2(cancel_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
+        let clean_r = Rect::from_min_size(pos2(pause_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
+        let has_done = jobs_now
+            .iter()
+            .any(|j| j.finished || j.cancelled || j.error.is_some());
+        if icon_button(
+            ui,
+            p,
+            clean_r,
+            ui.scope_id().with("queue-clean"),
+            Icon::Check,
+            FOREGROUND(),
+            has_done,
+            "Limpar concluídos",
+        )
+        .clicked()
+        {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                jobs.retain(|j| !(j.finished || j.cancelled || j.error.is_some()));
+            }
+            self.save_queue();
+        }
         if icon_button(
             ui,
             p,
@@ -3488,9 +3884,15 @@ impl App {
                 2.0,
             );
             centered(p, list_rect.center().x, list_rect.center().y + 4.0, "Nenhuma transferência");
-            let hint = "Clique em um arquivo para baixar";
-            let hw = text_width_p(p, hint, font(12.0, 400));
-            text(p, pos2(list_rect.center().x - hw / 2.0, list_rect.center().y + 28.0), hint, font(12.0, 400), MUTED());
+            let hint = match &self.folder_plan {
+                Some(name) => format!(
+                    "Mapeando «{name}»… {} itens",
+                    self.plan_seen.load(std::sync::atomic::Ordering::Relaxed)
+                ),
+                None => "Clique em um episódio para tocar, duplo clique para baixar".to_owned(),
+            };
+            let hw = text_width_p(p, &hint, font(12.0, 400));
+            text(p, pos2(list_rect.center().x - hw / 2.0, list_rect.center().y + 28.0), &hint, font(12.0, 400), MUTED());
             return;
         }
 
@@ -3516,9 +3918,6 @@ impl App {
             p.rect_filled(card, CornerRadius::same(RADIUS_TABLE), SECONDARY_HALF());
             p.rect_stroke(card, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER_HALF()), StrokeKind::Inside);
 
-            let max_chars = ((card.width() - 72.0) / 7.5).max(12.0) as usize;
-            text(tp, pos2(card.left() + 12.0, card.top() + 10.0), &truncate(&job.name, max_chars), font(13.0, 500), FOREGROUND());
-
             let pct = if job.total > 0 {
                 (job.done.min(job.total) as f32 / job.total as f32 * 100.0).round() as u32
             } else {
@@ -3529,7 +3928,7 @@ impl App {
                 ("Cancelado".to_owned(), MUTED(), MUTED())
             } else if let Some(e) = &job.error {
                 (format!("Erro: {}", truncate(e, 24)), DESTRUCTIVE(), DESTRUCTIVE())
-            } else if job.total > 0 && job.done >= job.total {
+            } else if job.finished {
                 ("Concluído".to_owned(), SUCCESS(), SUCCESS())
             } else if paused || !job.started {
                 ("Pausado".to_owned(), WARNING(), WARNING())
@@ -3542,7 +3941,12 @@ impl App {
             let sw = text_width_p(tp, &status_label, font(12.0, 500));
             text(tp, pos2(card.right() - 84.0 - sw, card.top() + 11.0), &status_label, font(12.0, 500), status_color);
 
-            let active = !job.cancelled && job.error.is_none() && !(job.total > 0 && job.done >= job.total);
+            // Nome ocupa só o que sobra à esquerda do status e dos dois botões.
+            let name_w = (card.width() - 104.0 - sw).max(40.0);
+            let name = truncate_w(tp, &job.name, font(13.0, 500), name_w);
+            text(tp, pos2(card.left() + 12.0, card.top() + 10.0), &name, font(13.0, 500), FOREGROUND());
+
+            let active = !job.cancelled && job.error.is_none() && !job.finished;
             let play_btn = Rect::from_min_size(pos2(card.right() - 76.0, card.top() + 6.0), vec2(32.0, 32.0));
             if icon_button(
                 ui,
@@ -4021,6 +4425,7 @@ fn load_queue(dir: &std::path::Path) -> Vec<Job> {
                 waiting: false,
                 cancelled: false,
                 started: false,
+                finished: false,
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             }
@@ -4231,6 +4636,53 @@ fn clear_parallel_parts(dest: &std::path::Path, ranges: usize) {
     let _ = std::fs::remove_file(std::path::PathBuf::from(joined));
 }
 
+/// Segundo clique do duplo clique numa pasta: a pasta já abriu no primeiro, então o
+/// segundo cai na tela de carregamento e só o relógio diz que era duplo clique.
+fn is_folder_double(elapsed: f64, any_click: bool) -> bool {
+    any_click && elapsed > 0.02 && elapsed <= PLAY_CLICK_DELAY
+}
+
+/// Percorre a pasta na nuvem e devolve (subpastas, vídeos) relativo à raiz.
+fn scan_folder(
+    client: &anitsu::Client,
+    root: &str,
+    seen: &std::sync::atomic::AtomicUsize,
+) -> Result<(Vec<String>, Vec<(String, String, i64)>), String> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut pending = vec![(root.to_owned(), String::new())];
+    while let Some((path, rel)) = pending.pop() {
+        let listing = client.list(&path).map_err(|e| e.to_string())?;
+        for f in listing.files {
+            let child_rel = if rel.is_empty() { f.name.clone() } else { format!("{rel}/{}", f.name) };
+            let child = join_path(&path, &f.name);
+            if f.is_directory {
+                dirs.push(child_rel.clone());
+                pending.push((child, child_rel));
+            } else if is_video(&f.name) {
+                files.push((child, child_rel, f.size));
+            }
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // De cima para baixo, como a pasta aparece no AniGUI.
+    files.sort_by(|a, b| natural_cmp(&a.1, &b.1));
+    Ok((dirs, files))
+}
+
+/// Caminho relativo da nuvem → caminho local, um `safe_name` por componente.
+/// Componentes `..` e vazios não sobrevivem, então nada escapa da pasta de downloads.
+fn local_rel(rel: &str) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for part in rel.split('/').filter(|p| !p.is_empty() && *p != "." && *p != "..") {
+        let safe = safe_name(part);
+        if !safe.is_empty() {
+            out.push(safe);
+        }
+    }
+    out
+}
+
 /// Nome seguro para gravar: só o último componente, sem caractere inválido do Windows,
 /// sem ponto/espaço no fim e sem nome reservado (CON, NUL, COM1…).
 fn safe_name(name: &str) -> String {
@@ -4320,6 +4772,32 @@ fn centered(p: &egui::Painter, cx: f32, y: f32, msg: &str) {
     text(p, pos2(cx - w / 2.0, y), msg, font(16.0, 400), MUTED());
 }
 
+/// Cartão de confirmação centrado: `Some(true)` confirmou, `Some(false)` cancelou.
+fn confirm_card(ui: &mut egui::Ui, p: &egui::Painter, full: Rect, title: &str, body: &str, ok: &str) -> Option<bool> {
+    p.rect_filled(full, CornerRadius::ZERO, OVERLAY());
+    let card = Rect::from_center_size(full.center(), vec2(480.0_f32.min(full.width() - 32.0), 208.0));
+    draw_panel(p, card, RADIUS_CARD);
+    text(p, pos2(card.left() + 24.0, card.top() + 22.0), title, font(18.0, 600), FOREGROUND());
+    paragraph(
+        p,
+        pos2(card.left() + 24.0, card.top() + 54.0),
+        card.width() - 48.0,
+        body,
+        font(13.0, 400),
+        MUTED(),
+    );
+    let by = card.bottom() - 24.0 - 36.0;
+    let cancel = Rect::from_min_size(pos2(card.right() - 24.0 - 200.0, by), vec2(96.0, 36.0));
+    let accept = Rect::from_min_size(pos2(card.right() - 24.0 - 96.0, by), vec2(96.0, 36.0));
+    if secondary_button(ui, p, cancel, ui.scope_id().with("conf-no"), "Cancelar", true, "Voltar").clicked() {
+        return Some(false);
+    }
+    if primary_button(ui, p, accept, ui.scope_id().with("conf-yes"), ok, true, ok).clicked() {
+        return Some(true);
+    }
+    None
+}
+
 fn gradient_rect(p: &egui::Painter, r: Rect, radius: u8, from: Color32, to: Color32) {
     let blend = |a: u8, b: u8| ((a as u16 + b as u16) / 2) as u8;
     let mid = Color32::from_rgba_premultiplied(
@@ -4366,6 +4844,10 @@ impl eframe::App for App {
         self.poll_catalog(ui.ctx());
         self.poll_covers(ui.ctx());
         self.poll_queue_end(ui.ctx());
+        self.poll_scan(ui.ctx());
+        self.flush_play_click(ui.ctx());
+        self.check_folder_double(ui.ctx());
+        self.pump_queue(ui.ctx());
 
         let now = ui.input(|i| i.time);
         if now >= self.queue_at {
@@ -5045,6 +5527,31 @@ mod tests {
         assert_eq!(safe_name("a<b>c:d\"e|f?g*h.mkv"), "a_b_c_d_e_f_g_h.mkv");
         let long = safe_name(&format!("{}.mkv", "a".repeat(400)));
         assert!(long.ends_with(".mkv") && long.chars().count() <= 150, "{long}");
+    }
+
+    #[test]
+    fn folder_download_paths_stay_inside_the_download_dir() {
+        assert_eq!(local_rel("Anime/01.mkv"), std::path::PathBuf::from("Anime").join("01.mkv"));
+        assert_eq!(local_rel("Anime eps/01 a.mkv"), std::path::PathBuf::from("Anime eps").join("01 a.mkv"));
+        // `..`, caminhos absolutos e separadores alternativos não escapam da pasta.
+        for evil in ["../../etc/passwd", "..\\..\\x.mkv", "C:/Windows/x.mkv", "a/../../b.mkv", "//servidor/share"] {
+            let rel = local_rel(evil);
+            assert!(
+                rel.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+                "{evil} virou {rel:?}"
+            );
+            assert!(!rel.is_absolute(), "{evil} virou {rel:?}");
+        }
+        assert_eq!(local_rel("Anime/*:?.mkv"), std::path::PathBuf::from("Anime").join("___.mkv"));
+    }
+
+    #[test]
+    fn second_click_right_after_opening_a_folder_asks_to_download_it() {
+        assert!(is_folder_double(0.16, true));
+        assert!(!is_folder_double(0.16, false));
+        // O clique que abriu a pasta chega junto: não pode virar confirmação.
+        assert!(!is_folder_double(0.0, true));
+        assert!(!is_folder_double(0.5, true), "fora da janela do duplo clique");
     }
 
     #[test]
