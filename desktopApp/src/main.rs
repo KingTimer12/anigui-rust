@@ -310,6 +310,25 @@ impl App {
         if let Some(path) = arg_value(&args, "--play-remote") {
             app.pending_play = Some(path);
         }
+        // Captura das imagens do README: estado inicial forçado por ANIGUI_SHOT_STATE.
+        match std::env::var("ANIGUI_SHOT_STATE").as_deref() {
+            Ok("list") => app.view = View::List,
+            Ok("catalog") => {
+                app.catalog_mode = true;
+                app.active_playlist = None;
+                app.load_catalog(&cc.egui_ctx);
+            }
+            Ok("playlist") => {
+                app.catalog_mode = false;
+                app.active_playlist = app.playlists.playlists.first().map(|p| p.id);
+            }
+            Ok("settings") => {
+                app.settings_backup = Some(app.settings.clone());
+                app.modal = Some(Modal::Settings);
+            }
+            Ok("about") => app.modal = Some(Modal::About),
+            _ => {}
+        }
         app
     }
 
@@ -4875,7 +4894,10 @@ impl eframe::App for App {
         self.canvas(ui);
 
         if let Some(left) = self.frames_left.as_mut() {
-            let shot_at = if self.demo { 120 } else { 240 };
+            let shot_at = std::env::var("ANIGUI_SHOT_AT")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(if self.demo { 120 } else { 240 });
             if *left == shot_at && !self.screenshot_sent {
                 self.screenshot_sent = true;
                 if std::env::var_os("ANIGUI_SCREENSHOT").is_some() {
@@ -5459,7 +5481,7 @@ fn main() -> eframe::Result<()> {
         "AniGUI",
         options,
         Box::new(move |cc| {
-            let frames = if demo { 180 } else { 420 };
+            let frames = std::env::var("ANIGUI_SHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(if demo { 180 } else { 420 });
             Ok(Box::new(App::new(cc, smoke.then_some(frames), view, demo)))
         }),
     )
