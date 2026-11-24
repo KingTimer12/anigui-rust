@@ -49,8 +49,10 @@ resolve_dep() {
   esac
 }
 
-# Duas passadas cobrem as dependências das dependências (ffmpeg, ass, placebo...).
-for _ in 1 2; do
+# Repete até nenhuma dependência nova aparecer: a árvore do ffmpeg/libass passa
+# de três níveis (freetype -> libpng, harfbuzz -> glib -> libintl...).
+while :; do
+  before="$(ls "$FRAMEWORKS" | wc -l)"
   for file in "$FRAMEWORKS"/*.dylib; do
     otool -L "$file" | tail -n +2 | awk '{print $1}' | while read -r dep; do
       base="$(basename "$dep")"
@@ -58,9 +60,13 @@ for _ in 1 2; do
       if resolved="$(resolve_dep "$dep")"; then
         cp "$resolved" "$FRAMEWORKS/$base"
         chmod u+w "$FRAMEWORKS/$base"
+      else
+        case "$dep" in /usr/lib/*|/System/*) continue ;; esac
+        echo "aviso: dependencia nao resolvida: $dep (de $(basename "$file"))" >&2
       fi
     done
   done
+  [ "$(ls "$FRAMEWORKS" | wc -l)" = "$before" ] && break
 done
 
 # Reescreve tudo para @loader_path, já que libmpv e deps ficam na mesma pasta.
