@@ -41,8 +41,11 @@ resolve_dep() {
   case "$1" in
     /usr/lib/*|/System/*) return 1 ;;
     @rpath/*|@loader_path/*)
-      cand="$BREW/lib/$(basename "$1")"
-      [ -f "$cand" ] && echo "$cand" && return 0
+      base="$(basename "$1")"
+      # Bottles antigos deixam o arquivo em opt/<formula>/lib, não em lib/.
+      for cand in "$BREW/lib/$base" "$BREW/opt/"*/lib/"$base"; do
+        [ -f "$cand" ] && echo "$cand" && return 0
+      done
       return 1 ;;
     /*) [ -f "$1" ] && echo "$1" && return 0; return 1 ;;
     *) return 1 ;;
@@ -85,7 +88,7 @@ done
 # de apontar para um arquivo que está em Frameworks. Sem isso o CI passa verde
 # e o libmpv só falha no Mac de quem não tem Homebrew.
 broken=0
-for file in "$FRAMEWORKS"/*.dylib; do
+for file in "$FRAMEWORKS"/*.dylib "$APP/Contents/MacOS/anigui-desktop"; do
   while read -r dep; do
     case "$dep" in
       /usr/lib/*|/System/*) ;;

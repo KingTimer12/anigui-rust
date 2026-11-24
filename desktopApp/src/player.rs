@@ -103,10 +103,12 @@ unsafe fn load() -> Result<Api, String> {
             return build_api(lib);
         }
     }
-    Err(format!(
-        "libmpv não encontrado ({}). Instale o pacote mpv/libmpv ou defina ANIGUI_LIBMPV. {last}",
-        LIB_NAMES.join(", ")
-    ))
+    // O toast corta em 96 colunas: o aviso acionável vem antes do detalhe do dyld.
+    #[cfg(target_os = "macos")]
+    const MSG: &str = "libmpv não carregou (macOS 15+ tem player embutido): use MPV ou VLC externo.";
+    #[cfg(not(target_os = "macos"))]
+    const MSG: &str = "libmpv não encontrado: instale o pacote mpv/libmpv ou defina ANIGUI_LIBMPV.";
+    Err(format!("{MSG} {last}"))
 }
 
 fn build_api(lib: libloading::Library) -> Result<Api, String> {
