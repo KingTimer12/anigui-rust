@@ -81,6 +81,36 @@ for file in "$FRAMEWORKS"/*.dylib; do
   done
 done
 
+# Confere que o bundle é autossuficiente: toda dependência fora do sistema tem
+# de apontar para um arquivo que está em Frameworks. Sem isso o CI passa verde
+# e o libmpv só falha no Mac de quem não tem Homebrew.
+broken=0
+for file in "$FRAMEWORKS"/*.dylib; do
+  while read -r dep; do
+    case "$dep" in
+      /usr/lib/*|/System/*) ;;
+      @loader_path/*)
+        if [ ! -f "$FRAMEWORKS/${dep#@loader_path/}" ]; then
+          echo "erro: $(basename "$file") depende de $dep, ausente no bundle" >&2
+          broken=1
+        fi ;;
+      *)
+        echo "erro: $(basename "$file") ainda aponta para fora do bundle: $dep" >&2
+        broken=1 ;;
+    esac
+  done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')
+done
+if [ "$broken" -ne 0 ]; then
+  echo "bundle incompleto: o libmpv nao carregaria sem o Homebrew" >&2
+  exit 1
+fi
+
+# Versão mínima do macOS exigida pelas dylibs (vem dos bottles do Homebrew).
+MINOS="$(for file in "$FRAMEWORKS"/*.dylib; do
+  otool -l "$file" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; f=0}'
+done | sort -t. -k1,1n -k2,2n | tail -1)"
+echo "libmpv e dependencias exigem macOS ${MINOS:-?}+"
+
 # Assinatura ad-hoc: sem ela o macOS mata o binário no Apple Silicon.
 codesign --force --deep --sign - "$APP"
 echo "ok: $APP"
