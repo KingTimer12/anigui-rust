@@ -39,11 +39,11 @@ Na [release mais recente](https://github.com/SouBryan/anigui-rust/releases/lates
 
 Windows, AppImage, tar.gz e macOS já vão com o libmpv embutido. Os pacotes `.deb`/`.rpm` dependem do libmpv da própria distro (é o jeito certo de atualizar junto com o sistema).
 
-No macOS o app não é assinado: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`. O player embutido (libmpv via OpenGL) ainda não funciona no macOS; lá use **mpv** ou **VLC** externo nas configurações.
+No macOS o app não é assinado: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`. O player embutido dos pacotes macOS exige **macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew, compilados para essa versão); no macOS 11 a 14 o app abre normalmente, mas use **mpv** ou **VLC** externo nas configurações.
 
 ## Requisitos
 
-- Windows 10/11 x64, macOS 11+ (Intel ou Apple Silicon) ou Linux x64 (X11 ou Wayland).
+- Windows 10/11 x64, macOS 11+ (Intel ou Apple Silicon; player embutido só no 15+) ou Linux x64 (X11 ou Wayland).
 - [Rust](https://rustup.rs) estável. No Windows, toolchain MSVC com Build Tools do Visual Studio ("Desenvolvimento para desktop com C++"); no Linux, `libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev`; no macOS, Xcode Command Line Tools.
 - Uma conta no Anitsu.
 
@@ -63,7 +63,7 @@ cargo run --manifest-path desktopApp/Cargo.toml
 
 ### Player embutido
 
-O player precisa do libmpv: no Windows o `libmpv-2.dll` (build LGPL) na mesma pasta do executável, no Linux `libmpv.so.2`/`.1`, no macOS `libmpv.2.dylib`. Os pacotes da [release](https://github.com/SouBryan/anigui-rust/releases/latest) já trazem a biblioteca (ou dependem do pacote da distro); quem compila do código baixa o dll no [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) e copia para `desktopApp\target\release\`. O caminho também pode ser forçado pela variável `ANIGUI_LIBMPV`.
+O player precisa do libmpv: no Windows o `libmpv-2.dll` (build LGPL) na mesma pasta do executável, no Linux `libmpv.so.2`/`.1`, no macOS `libmpv.2.dylib` (em desenvolvimento basta `brew install mpv`). Os pacotes da [release](https://github.com/SouBryan/anigui-rust/releases/latest) já trazem a biblioteca (ou dependem do pacote da distro); quem compila do código baixa o dll no [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) e copia para `desktopApp\target\release\`. O caminho também pode ser forçado pela variável `ANIGUI_LIBMPV`.
 
 Sem a biblioteca o app abre, mas só os players externos funcionam.
 
