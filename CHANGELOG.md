@@ -1,0 +1,127 @@
+# Changelog
+
+Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); o projeto usa
+versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
+[Releases](https://github.com/SouBryan/anigui-rust/releases).
+
+## [Não lançado]
+
+### Documentação
+
+- `documentação interna`: documentação de desenvolvimento (arquitetura, módulos, fluxos, persistência, CI,
+  testes, limitações e convenções).
+- `CHANGELOG.md`: histórico de versões que antes só existia nas notas do GitHub.
+- `THIRD-PARTY.md`: corrige o build do libmpv em uso (2026-11-22, x64 e ARM64, com SHA-256 de cada
+  arquivo) e documenta o libmpv/dependências embutidos nos pacotes de macOS e Linux.
+
+## [0.5.5] — 2026-11-24
+
+### Corrigido
+
+- **macOS: o player embutido funciona.** As funções OpenGL passaram a ser resolvidas no
+  `OpenGL.framework` (o render API do libmpv só precisa de `get_proc_address`, não de
+  `CGLContextObj`). Antes o `resolve_gl` devolvia nulo e nada era desenhado.
+- **O `.app` do macOS agora é autossuficiente.** O script de bundle fazia só duas passadas atrás das
+  dependências e deixava 6 dylibs de fora (`libintl`, `libpng16`, `libglib`, `libgraphite2`,
+  `libbrotlidec`, `libmpg123`), então o libmpv só carregava em Mac com Homebrew instalado. O bundle
+  passou de 42 para 50 dylibs nas duas arquiteturas.
+
+### Adicionado
+
+- Validação no build do macOS: se faltar uma dylib ou sobrar caminho para fora do `.app`, o job
+  falha em vez de sair verde. O script também imprime o `minos` exigido pelas dylibs.
+- Aviso acionável quando o player embutido não carrega ("macOS 15+ tem player embutido: use MPV ou
+  VLC externo").
+
+### Alterado
+
+- Documentado que o player embutido dos pacotes macOS exige **macOS 15+** (README e notas da
+  release); do 11 ao 14 o app abre normalmente com player externo.
+- Busca de dylibs `@rpath` também em `opt/<formula>/lib` do Homebrew, e validação cobre o executável
+  além das dylibs.
+
+Contribuição de [@KingTimer12](https://github.com/KingTimer12) (PR [#1](https://github.com/SouBryan/anigui-rust/pull/1)).
+
+## [0.5.4] — 2026-11-23
+
+### Adicionado
+
+- Clique simples no episódio abre o player; **duplo clique** baixa.
+- Duplo clique numa pasta baixa a pasta inteira (subpastas preservadas, ordem natural dos episódios),
+  pedindo confirmação.
+- Menu de botão direito no episódio ("Baixar episódio", "Reproduzir no player") e na pasta ("Baixar a
+  pasta", "Baixar somente pastas", "Abrir pasta").
+- A fila baixa de cima para baixo; o ✓ no cabeçalho limpa os concluídos; o player passa sozinho para o
+  próximo episódio.
+- Excluir playlist pelo **X** que aparece no hover (com confirmação).
+
+### Corrigido
+
+- Clique na barra A–Z do catálogo não era capturado pelos cards sobrepostos.
+- Windows: o app não abre mais uma janela de terminal junto.
+
+## [0.5.3] — 2026-11-22
+
+### Adicionado
+
+- Instaladores Windows (Inno Setup e MSI/WiX) e build oficial de Windows ARM64.
+
+### Corrigido
+
+- Correções do pipeline de release: WiX e runners do macOS, `libxkbcommon-x11` no smoke e no `.deb`.
+
+## [0.5.2] — 2026-11-21
+
+### Segurança
+
+- Nome de arquivo do download passa por sanitização: sem `..`/caminho absoluto e sem caracteres
+  proibidos no Windows.
+
+## [0.5.1] — 2026-11-21
+
+### Adicionado
+
+- Playlists: renomear pelo lápis e escolher capa (anime da playlist ou PNG/JPG do computador).
+
+### Corrigido
+
+- Capas não esticam mais fora de proporção.
+
+## [0.5.0] — 2026-11-21
+
+### Adicionado
+
+- Playlists: vários animes numa mesma fila, "Adicionar pasta" e "Adicionar episódios", tocar em ordem
+  ou aleatória, anterior/próximo no player.
+- README novo com tutorial de build e capturas; documentação interna passou a ficar fora do
+  repositório.
+
+## [0.4.0] — 2026-11-19
+
+### Adicionado
+
+- Ícone nativo do app, player com tela cheia e controles completos, cabeçalho limpo e rolagem.
+
+## [0.3.0] — 2026-11-19
+
+### Adicionado
+
+- Tema claro/escuro, menu de perfil, catálogo local (capas, ano, episódios, nota), players externos
+  (MPV/VLC) com proxy local, pausa real dos downloads.
+- Documentação do player embutido.
+
+### Corrigido
+
+- Timeout de streaming para downloads e proxy durarem arquivos grandes.
+
+## [0.2.0-alpha.1] — 2026-11-19
+
+### Adicionado
+
+- Player embutido com libmpv, tela de configurações e downloads paralelos por faixa.
+
+## [0.1.0-alpha.1] — 2026-11-19
+
+### Adicionado
+
+- Primeira versão: login pelo Discord (OAuth PKCE), navegação do acervo e downloads com retomada.

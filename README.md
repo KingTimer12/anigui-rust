@@ -69,7 +69,7 @@ Sem a biblioteca o app abre, mas só os players externos funcionam.
 
 ### Primeiro uso
 
-Clique em **Entrar com Discord** e autorize a conta que você já usa no Anitsu. A sessão fica guardada no Credential Manager do Windows, cifrada; para sair, use **Logout** no menu do perfil.
+Clique em **Entrar com Discord** e autorize a conta que você já usa no Anitsu. A sessão fica guardada cifrada, com a chave no cofre do sistema (Credential Manager no Windows, Keychain no macOS, Secret Service no Linux); para sair, use **Logout** no menu do perfil.
 
 ![Player](docs/player.png)
 
@@ -83,7 +83,11 @@ Clique em **Entrar com Discord** e autorize a conta que você já usa no Anitsu.
 | M | mudo |
 | Esc | sai da tela cheia |
 
-Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` (preferências, fila de downloads, playlists e cache do catálogo).
+Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` no Windows, `~/Library/Application Support/AniGUI` no macOS e `~/.local/share/AniGUI` no Linux (preferências, fila de downloads, playlists e cache do catálogo).
+
+## Documentação para desenvolvimento
+
+Arquitetura, módulos, fluxos, persistência, CI e convenções: [documentação interna](documentação interna). Histórico de versões: [CHANGELOG.md](CHANGELOG.md).
 
 ## Licenças e créditos
 
