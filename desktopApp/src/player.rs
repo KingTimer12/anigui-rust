@@ -81,6 +81,11 @@ unsafe fn load() -> Result<Api, String> {
             tried.push(dir.join("../Frameworks").join(name));
         }
         tried.push(std::path::Path::new("desktopApp/vendor").join(name));
+        // dlopen com nome solto não procura no prefixo do Homebrew.
+        #[cfg(target_os = "macos")]
+        for prefix in ["/opt/homebrew/lib", "/usr/local/lib"] {
+            tried.push(std::path::Path::new(prefix).join(name));
+        }
     }
     let mut last = String::new();
     for cand in &tried {
@@ -624,11 +629,20 @@ fn resolve_gl(name: &str) -> *mut c_void {
     unsafe { getter(cname.as_ptr()) }
 }
 
-/// macOS: o render API do mpv exige CGLContextObj, que o eframe não expõe.
-/// Sem ele o player embutido não renderiza; no macOS use mpv/VLC externo.
+/// macOS: não há glXGetProcAddress/wglGetProcAddress; as funções GL são
+/// símbolos exportados do OpenGL.framework (o mesmo que o glutin do eframe carrega).
 #[cfg(target_os = "macos")]
-fn resolve_gl(_name: &str) -> *mut c_void {
-    std::ptr::null_mut()
+fn resolve_gl(name: &str) -> *mut c_void {
+    use std::sync::OnceLock;
+    static OPENGL: OnceLock<Option<libloading::Library>> = OnceLock::new();
+    let lib = OPENGL.get_or_init(|| unsafe {
+        libloading::Library::new("/System/Library/Frameworks/OpenGL.framework/OpenGL").ok()
+    });
+    let Some(lib) = lib else { return std::ptr::null_mut() };
+    match unsafe { lib.get::<*mut c_void>(name.as_bytes()) } {
+        Ok(sym) => *sym,
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 extern "C" fn update_repaint(ctx: *mut c_void) {
