@@ -3522,7 +3522,7 @@ impl App {
         let mut items: Vec<playlist::Item> = listing
             .files
             .iter()
-            .filter(|f| !f.is_directory && is_video(&f.name))
+            .filter(|f| !f.is_directory && is_media(&f.name))
             .map(|f| playlist::Item { path: join_path(&self.path, &f.name), name: f.name.clone(), size: f.size })
             .collect();
         items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
@@ -4695,6 +4695,11 @@ fn is_media(name: &str) -> bool {
     is_video(name) || is_audio(name)
 }
 
+/// O que "Baixar a pasta" leva junto: mídia e mangá (cbz). Legendas ficam de fora.
+fn is_downloadable(name: &str) -> bool {
+    is_media(name) || ext_of(name) == "cbz"
+}
+
 /// Ordem humana: `E2` antes de `E10`, e maiúsculas/minúsculas empatam.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
@@ -4821,7 +4826,7 @@ fn scan_folder(
             if f.is_directory {
                 dirs.push(child_rel.clone());
                 pending.push((child, child_rel));
-            } else if is_video(&f.name) {
+            } else if is_downloadable(&f.name) {
                 files.push((child, child_rel, f.size));
             }
             seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5740,6 +5745,15 @@ mod tests {
         assert!(!is_media("volume.epub"));
         assert_eq!(ext_of("Ep 01.MKV"), "mkv");
         assert_eq!(ext_of("sem-extensao"), "sem-extensao");
+    }
+
+    #[test]
+    fn folder_download_takes_media_and_cbz_only() {
+        assert!(is_downloadable("01.mkv"));
+        assert!(is_downloadable("01 - Dive.mp3"));
+        assert!(is_downloadable("Vol. 11 Ch. 106.cbz"));
+        assert!(!is_downloadable("legenda.srt"));
+        assert!(!is_downloadable("capa.jpg"));
     }
 
     #[test]
