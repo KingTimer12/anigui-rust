@@ -75,7 +75,7 @@ struct LogMessage {
 }
 
 const EVENT_LOG_MESSAGE: c_int = 2;
-const LOG_LEVEL_ERROR: c_int = 4;
+const LOG_LEVEL_ERROR: c_int = 20;
 
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
@@ -249,7 +249,7 @@ impl Player {
         }
         // Avisos/erros do mpv (ex.: "Failed to open ...: SSL certificate problem") viram toast no
         // app em vez de um player parado em 00:00 sem explicação.
-        unsafe { (api.request_log_messages)(handle, c"warn".as_ptr()) };
+        unsafe { (api.request_log_messages)(handle, c"error".as_ptr()) };
         Ok(Self {
             api,
             handle,
@@ -282,8 +282,23 @@ impl Player {
                 }
                 let text = unsafe { std::ffi::CStr::from_ptr(msg.text) }.to_string_lossy().into_owned();
                 // Em debug o console do run-debug.cmd mostra o erro inteiro (o toast corta).
-                eprintln!("mpv: {text}");
-                self.pending_mpv_error = Some(text);
+                let prefix = if msg._prefix.is_null() {
+                    String::new()
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(msg._prefix) }.to_string_lossy().into_owned()
+                };
+                eprintln!("mpv[{prefix}] {text}");
+                // O mpv manda "Failed to open <url>\n<motivo>" e o toast é de uma linha: sem pegar a
+                // última linha, o aviso mostra só a URL e o motivo (TLS, 403, codec) se perde.
+                let reason = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .next_back()
+                    .unwrap_or("")
+                    .to_owned();
+                self.pending_mpv_error =
+                    Some(if reason.is_empty() || reason == text.trim() { text } else { reason });
             }
         }
     }

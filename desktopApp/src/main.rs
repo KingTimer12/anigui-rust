@@ -200,6 +200,7 @@ struct App {
     reader_tx: std::sync::mpsc::Sender<ReaderMsg>,
     reader_rx: std::sync::mpsc::Receiver<ReaderMsg>,
     streams: Vec<external::Stream>,
+    player_proxy: Option<external::Stream>,
 }
 
 impl App {
@@ -298,6 +299,7 @@ impl App {
             reader_tx,
             reader_rx,
             streams: Vec::new(),
+            player_proxy: None,
         };
         if demo {
             app.phase = Phase::Ready;
@@ -805,11 +807,24 @@ impl App {
         if self.external_play(None, Some(&remote), &title) {
             return;
         }
+        // O libmpv que a gente empacota foi compilado com OpenSSL e sem CA: qualquer https falha na
+        // verificação (não é o servidor). O proxy local, que os players externos já usam, faz o TLS
+        // pelo reqwest e entrega http para o mpv; de quebra o Cookie da sessão não vai para o player.
         let cookie = self
             .session
             .as_ref()
             .and_then(|s| auth::cookie_from_session(s).ok());
-        self.open_player_url(ctx, remote_url(&remote), title, cookie);
+        let Some(cookie) = cookie else {
+            self.open_player_url(ctx, remote_url(&remote), title, None);
+            return;
+        };
+        match external::start_proxy(&remote, &cookie) {
+            Ok((url, stream)) => {
+                self.open_player_url(ctx, url, title, None);
+                self.player_proxy = Some(stream);
+            }
+            Err(e) => self.player_error = Some(e),
+        }
     }
 
     /// Abre o player quando a janela de duplo clique já passou (clique simples em episódio).
@@ -1141,6 +1156,7 @@ impl App {
     }
 
     fn open_player_url(&mut self, ctx: &egui::Context, url: String, title: String, cookie: Option<String>) {
+        self.player_proxy = None;
         match player::Player::new(ctx.clone(), url, cookie) {
             Ok(p) => {
                 self.player = Some(Arc::new(Mutex::new(p)));
@@ -3061,6 +3077,7 @@ impl App {
             return;
         };
         self.player = None;
+        self.player_proxy = None;
         // shortcut: o cache guarda um cbz inteiro por capítulo e nunca é limpo; limpar quando começar a incomodar.
         let file = reader_cache_dir().join(safe_name(&title));
         self.reader = Some(Reader {
