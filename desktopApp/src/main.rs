@@ -126,6 +126,7 @@ struct App {
     search: Option<SearchResponse>,
     search_hits: Vec<catalog::Entry>,
     search_page: bool,
+    search_loading: bool,
     catalog_mode: bool,
     catalog: Option<Vec<catalog::Entry>>,
     catalog_progress: Option<(usize, usize)>,
@@ -221,6 +222,7 @@ impl App {
             search: None,
             search_hits: Vec::new(),
             search_page: false,
+            search_loading: false,
             catalog_mode,
             catalog: None,
             catalog_progress: None,
@@ -569,10 +571,8 @@ impl App {
         self.search_page = true;
         self.active_playlist = None;
         self.scroll = 0.0;
-        if self.catalog.is_some() {
-            self.search_hits = self.search_hits_now();
-            self.search = None;
-        } else {
+        // Se o popover já buscou esta consulta, não repete a chamada.
+        if self.search.is_none() && self.search_hits.is_empty() && !self.search_loading {
             self.run_search(ctx);
         }
     }
@@ -1272,6 +1272,8 @@ impl App {
         self.favorites.iter().any(|f| f == path)
     }
 
+    /// Busca no Anitsu: é a única fonte que sabe o que existe de verdade no acervo. O catálogo
+    /// local (nomes do Jikan) só entra quando o servidor não responde ou não acha nada.
     fn run_search(&mut self, ctx: &egui::Context) {
         if self.demo {
             return;
@@ -1280,12 +1282,12 @@ impl App {
         if q.is_empty() {
             return;
         }
-        if self.catalog.is_some() {
+        self.search_loading = true;
+        self.search_hits.clear();
+        let Some(session) = self.session.clone() else {
             self.search_hits = self.search_hits_now();
             self.search = None;
-            return;
-        }
-        let Some(session) = self.session.clone() else {
+            self.search_loading = false;
             return;
         };
         self.spawn(ctx, move || match session_client(session) {
@@ -1341,13 +1343,19 @@ impl App {
                 self.rx = None;
             }
             Msg::Searched(result) => {
+                self.search_loading = false;
                 match result {
-                    Ok(mut s) => {
-                        let q = self.query.clone();
-                        s.results.retain(|r| catalog::matches(&r.name, &q) || catalog::matches(&r.path, &q));
+                    // Resultado do servidor: guarda cru; a tela separa exatos e aproximados.
+                    Ok(s) if !s.results.is_empty() => {
                         self.search = Some(s);
+                        self.search_hits.clear();
                     }
-                    Err(_) => self.search = None,
+                    // Vazio ou fora do ar: o catálogo local cobre a consulta.
+                    _ => {
+                        self.search_hits = self.search_hits_now();
+                        self.search =
+                            Some(SearchResponse { query: self.query.clone(), results: Vec::new() });
+                    }
                 }
                 self.rx = None;
             }
@@ -1893,22 +1901,23 @@ impl App {
         if self.query.trim().is_empty() || self.search_page {
             return;
         }
-        // Com catálogo local a sugestão é exata; sem catálogo, usa a sugestão do servidor.
+        // Servidor primeiro (o nome da pasta é o que existe); o catálogo local só no fallback.
         let rows: Vec<(String, String, String)> = if !self.search_hits.is_empty() {
             self.search_hits
                 .iter()
                 .take(6)
-                .map(|e| (e.title.clone(), e.folder(), "anime".to_owned()))
+                .map(|e| (e.name.clone(), e.folder(), "catálogo".to_owned()))
                 .collect()
         } else if let Some(results) = &self.search {
-            results
-                .results
+            let (matched, others) = split_hits(&results.results, self.query.trim());
+            matched
                 .iter()
+                .chain(others.iter())
                 .take(6)
                 .map(|r| (r.name.clone(), r.path.clone(), r.kind.clone()))
                 .collect()
         } else {
-            return;
+            Vec::new()
         };
 
         let pw = anchor.width().max(320.0);
@@ -1916,10 +1925,19 @@ impl App {
         let py = anchor.bottom() + 6.0;
 
         if rows.is_empty() {
+            // Sem resultado e sem busca em andamento: ainda no debounce, não abre painel.
+            if !self.search_loading && self.search.is_none() {
+                return;
+            }
             let panel = Rect::from_min_size(pos2(px, py), vec2(pw, 48.0));
             p.rect_filled(panel, CornerRadius::same(RADIUS_TABLE), SURFACE());
             p.rect_stroke(panel, CornerRadius::same(RADIUS_TABLE), Stroke::new(1.0, BORDER()), StrokeKind::Inside);
-            text(p, pos2(panel.left() + 14.0, panel.center().y - 9.0), "Nenhum resultado. Enter abre a busca completa.", font(13.0, 400), MUTED());
+            let msg = if self.search_loading {
+                "Buscando…"
+            } else {
+                "Nenhum resultado. Enter abre a busca completa."
+            };
+            text(p, pos2(panel.left() + 14.0, panel.center().y - 9.0), msg, font(13.0, 400), MUTED());
             return;
         }
 
@@ -4576,6 +4594,24 @@ fn anime_of(path: &str) -> Option<String> {
     path.rsplit_once('/').map(|(dir, _)| dir.to_owned())
 }
 
+/// Separa o que casa com a consulta do que o servidor devolveu por aproximação.
+/// A ordem do servidor é mantida dentro de cada grupo.
+fn split_hits<'a>(
+    results: &'a [anitsu::SearchResult],
+    query: &str,
+) -> (Vec<&'a anitsu::SearchResult>, Vec<&'a anitsu::SearchResult>) {
+    let mut matched = Vec::new();
+    let mut others = Vec::new();
+    for r in results {
+        if catalog::matches(&r.name, query) || catalog::matches(&r.path, query) {
+            matched.push(r);
+        } else {
+            others.push(r);
+        }
+    }
+    (matched, others)
+}
+
 /// Extensão em minúsculas, sem o ponto (`Ep 01.MKV` -> `mkv`).
 fn ext_of(name: &str) -> String {
     name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
@@ -5639,5 +5675,24 @@ mod tests {
         assert!(!is_media("volume.epub"));
         assert_eq!(ext_of("Ep 01.MKV"), "mkv");
         assert_eq!(ext_of("sem-extensao"), "sem-extensao");
+    }
+
+    #[test]
+    fn server_noise_goes_after_the_hits_that_match() {
+        let mk = |name: &str, path: &str| anitsu::SearchResult {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            kind: "anime".to_owned(),
+        };
+        let results = vec![
+            mk("Radiant", "Animes/Letra R/Radiant"),
+            mk("Re-Zero kara Hajimeru", "Animes/Letra R/Re-Zero"),
+            mk("Ragnastrike Angels", "Animes/Letra R/Ragnastrike Angels"),
+        ];
+        let (matched, others) = split_hits(&results, "re:zero");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].name, "Re-Zero kara Hajimeru");
+        assert_eq!(others.len(), 2);
+        assert_eq!(others[0].name, "Radiant", "ordem do servidor é mantida");
     }
 }
