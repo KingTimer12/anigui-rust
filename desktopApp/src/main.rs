@@ -776,6 +776,11 @@ impl App {
 
     /// Abre um episódio sem mexer na fila: usado pela própria fila.
     fn open_remote(&mut self, ctx: &egui::Context, remote: String, title: String) {
+        // Só vídeo/áudio vão para o player. Mangá (cbz/epub/pdf) no mpv abria lixo do zip.
+        if !is_media(&title) {
+            self.player_error = Some("não abre no player: leitor de mangá (cbz/epub/pdf) ainda não existe".to_owned());
+            return;
+        }
         if self.external_play(None, Some(&remote), &title) {
             return;
         }
@@ -4547,9 +4552,22 @@ fn anime_of(path: &str) -> Option<String> {
     path.rsplit_once('/').map(|(dir, _)| dir.to_owned())
 }
 
+/// Extensão em minúsculas, sem o ponto (`Ep 01.MKV` -> `mkv`).
+fn ext_of(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
+}
+
 fn is_video(name: &str) -> bool {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "mkv" | "mp4" | "avi" | "m4v" | "webm" | "mov" | "ts" | "wmv" | "flv")
+    matches!(ext_of(name).as_str(), "mkv" | "mp4" | "avi" | "m4v" | "webm" | "mov" | "ts" | "wmv" | "flv")
+}
+
+fn is_audio(name: &str) -> bool {
+    matches!(ext_of(name).as_str(), "mp3" | "flac" | "ogg" | "m4a" | "wav" | "opus" | "aac" | "wma")
+}
+
+/// O que o player embutido consegue abrir hoje (vídeo e áudio; mangá não tem leitor).
+fn is_media(name: &str) -> bool {
+    is_video(name) || is_audio(name)
 }
 
 /// Ordem humana: `E2` antes de `E10`, e maiúsculas/minúsculas empatam.
@@ -5584,5 +5602,18 @@ mod tests {
         assert!(!is_video("sem-extensao"));
         assert_eq!(anime_of("Animes/B/Naruto/01.mkv").as_deref(), Some("Animes/B/Naruto"));
         assert_eq!(anime_of("solto.mkv"), None);
+    }
+
+    #[test]
+    fn player_only_takes_video_and_audio() {
+        assert!(is_media("01 - Dive.mp3"));
+        assert!(is_media("ost.flac"));
+        assert!(is_media("ep.mkv"));
+        // Mangá não tem leitor: não pode cair no mpv (que abria lixo de dentro do zip).
+        assert!(!is_media("Vol. 11 Ch. 106.cbz"));
+        assert!(!is_media("capitulo.pdf"));
+        assert!(!is_media("volume.epub"));
+        assert_eq!(ext_of("Ep 01.MKV"), "mkv");
+        assert_eq!(ext_of("sem-extensao"), "sem-extensao");
     }
 }
