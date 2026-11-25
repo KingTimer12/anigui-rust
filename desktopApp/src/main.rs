@@ -1082,7 +1082,8 @@ impl App {
 
     /// Avança a fila quando o mpv termina o arquivo atual.
     fn poll_queue_end(&mut self, ctx: &egui::Context) {
-        if self.queue_eof_handled || self.queue_pos + 1 >= self.queue.len() {
+        // Player fechado (ou externo) não tem eof para acompanhar.
+        if self.player_hidden || self.queue_eof_handled || self.queue_pos + 1 >= self.queue.len() {
             return;
         }
         let Some(player) = self.player.clone() else { return };
