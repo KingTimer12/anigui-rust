@@ -52,7 +52,30 @@ struct Api {
     render_set_update: unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void),
     render_free: unsafe extern "C" fn(RenderCtx),
     terminate_destroy: unsafe extern "C" fn(Handle),
+    request_log_messages: unsafe extern "C" fn(Handle, *const c_char) -> c_int,
+    wait_event: unsafe extern "C" fn(Handle, f64) -> *mut MpvEvent,
 }
+
+/// `mpv_event` de `client.h`. Só o começo é lido; o resto depende do tipo do evento.
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    _error: c_int,
+    _reply_userdata: u64,
+    data: *mut c_void,
+}
+
+/// `mpv_event_log_message`.
+#[repr(C)]
+struct LogMessage {
+    _prefix: *const c_char,
+    _level: *const c_char,
+    text: *const c_char,
+    log_level: c_int,
+}
+
+const EVENT_LOG_MESSAGE: c_int = 2;
+const LOG_LEVEL_ERROR: c_int = 4;
 
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
@@ -76,10 +99,23 @@ unsafe fn load() -> Result<Api, String> {
         tried.push(std::path::PathBuf::from(custom));
     }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    // Também até três pastas acima do exe: a build de debug roda em target/debug, com o libmpv
+    // na raiz do desktopApp.
+    let mut dirs: Vec<std::path::PathBuf> = exe_dir.iter().cloned().collect();
+    if let Some(start) = &exe_dir {
+        let mut up = start.as_path();
+        for _ in 0..3 {
+            let Some(parent) = up.parent() else { break };
+            dirs.push(parent.to_path_buf());
+            up = parent;
+        }
+    }
     for name in LIB_NAMES {
-        if let Some(dir) = &exe_dir {
+        for dir in &dirs {
             tried.push(dir.join(name));
-            #[cfg(target_os = "macos")]
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = &exe_dir {
             tried.push(dir.join("../Frameworks").join(name));
         }
         tried.push(std::path::Path::new("desktopApp/vendor").join(name));
@@ -110,7 +146,14 @@ unsafe fn load() -> Result<Api, String> {
     const MSG: &str = "libmpv não carregou (macOS 15+ tem player embutido): use MPV ou VLC externo.";
     #[cfg(not(target_os = "macos"))]
     const MSG: &str = "libmpv não encontrado: instale o pacote mpv/libmpv ou defina ANIGUI_LIBMPV.";
-    Err(format!("{MSG} {last}"))
+    // O detalhe (todos os caminhos tentados) vai para o stderr, que no debug vira anigui-debug.log.
+    eprintln!("libmpv: nenhum candidato carregou; tentados: {tried:?}");
+    if last.is_empty() {
+        Err(MSG.to_owned())
+    } else {
+        eprintln!("libmpv: último erro: {last}");
+        Err(format!("libmpv não carregou: {last}"))
+    }
 }
 
 fn build_api(lib: libloading::Library) -> Result<Api, String> {
@@ -141,6 +184,8 @@ fn build_api(lib: libloading::Library) -> Result<Api, String> {
         render_set_update: f!("mpv_render_context_set_update_callback", unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void)),
         render_free: f!("mpv_render_context_free", unsafe extern "C" fn(RenderCtx)),
         terminate_destroy: f!("mpv_terminate_destroy", unsafe extern "C" fn(Handle)),
+        request_log_messages: f!("mpv_request_log_messages", unsafe extern "C" fn(Handle, *const c_char) -> c_int),
+        wait_event: f!("mpv_wait_event", unsafe extern "C" fn(Handle, f64) -> *mut MpvEvent),
     })
 }
 
@@ -154,6 +199,8 @@ pub struct Player {
     target: Option<Target>,
     quad: Option<Quad>,
     pub error: Option<String>,
+    /// Última mensagem de erro do mpv ainda não mostrada ao usuário (o motivo de um 00:00).
+    pending_mpv_error: Option<String>,
 }
 
 struct Target {
@@ -185,6 +232,9 @@ impl Player {
             ("cache", "yes".to_owned()),
             ("keep-open", "no".to_owned()),
             ("audio-display", "no".to_owned()),
+            // A URL da nuvem é `/api/download?path=arquivo.mkv`: sem extensão no caminho o mpv
+            // manda para o yt-dlp, que não tem nada a ver com isso e só atrapalha.
+            ("ytdl", "no".to_owned()),
         ];
         if let Some(cookie) = cookie.as_deref() {
             options.push(("http-header-fields", format!("Cookie: {cookie}")));
@@ -197,6 +247,9 @@ impl Player {
         if unsafe { (api.init)(handle) } != 0 {
             return Err("mpv_initialize falhou".to_owned());
         }
+        // Avisos/erros do mpv (ex.: "Failed to open ...: SSL certificate problem") viram toast no
+        // app em vez de um player parado em 00:00 sem explicação.
+        unsafe { (api.request_log_messages)(handle, c"warn".as_ptr()) };
         Ok(Self {
             api,
             handle,
@@ -207,7 +260,37 @@ impl Player {
             target: None,
             quad: None,
             error: None,
+            pending_mpv_error: None,
         })
+    }
+
+    /// Drena os eventos do mpv e guarda o último erro. Chamar a cada frame.
+    pub fn poll_logs(&mut self) {
+        loop {
+            let ev = unsafe { (self.api.wait_event)(self.handle, 0.0) };
+            if ev.is_null() {
+                break;
+            }
+            let (id, data) = unsafe { ((*ev).event_id, (*ev).data) };
+            if id == 0 {
+                break;
+            }
+            if id == EVENT_LOG_MESSAGE && !data.is_null() {
+                let msg = unsafe { &*(data as *const LogMessage) };
+                if msg.log_level < LOG_LEVEL_ERROR || msg.text.is_null() {
+                    continue;
+                }
+                let text = unsafe { std::ffi::CStr::from_ptr(msg.text) }.to_string_lossy().into_owned();
+                // Em debug o console do run-debug.cmd mostra o erro inteiro (o toast corta).
+                eprintln!("mpv: {text}");
+                self.pending_mpv_error = Some(text);
+            }
+        }
+    }
+
+    /// Devolve o erro do mpv uma vez só, para a UI mostrar como aviso.
+    pub fn take_mpv_error(&mut self) -> Option<String> {
+        self.pending_mpv_error.take()
     }
 
     pub fn render(&mut self, gl: &glow::Context, info: egui::PaintCallbackInfo) {

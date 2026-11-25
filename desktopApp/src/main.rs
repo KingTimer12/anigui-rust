@@ -1404,6 +1404,16 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_reader(ctx);
+        // Erro do mpv (link quebrado, TLS, codec) vira aviso: senão o player fica em 00:00 mudo.
+        if let Some(player) = self.player.as_ref() {
+            let mut guard = player.lock().unwrap();
+            guard.poll_logs();
+            let err = guard.take_mpv_error();
+            drop(guard);
+            if let Some(e) = err {
+                self.player_error = Some(e);
+            }
+        }
         let Some(rx) = &self.rx else { return };
         match rx.try_recv() {
             Ok(msg) => self.apply(ctx, msg),
