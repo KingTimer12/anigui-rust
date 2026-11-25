@@ -2580,7 +2580,9 @@ impl App {
             text(p, pos2(outer.right() - 40.0 - size_w, row.center().y - 8.0), &size, font(12.0, 400), MUTED());
 
             let rm = Rect::from_center_size(pos2(outer.right() - 26.0, row.center().y), vec2(28.0, 28.0));
-            let rm_resp = ui.interact(rm, ui.scope_id().with(("pl-rm", i)), Sense::click()).on_hover_text("Remover da playlist");
+            // Id próprio: a lixeira da sidebar e o X da linha da playlist aberta convivem no
+            // mesmo frame, e id repetido compartilha hover/clique (um clique vira os dois).
+            let rm_resp = ui.interact(rm, ui.scope_id().with(("pl-item-rm", i)), Sense::click()).on_hover_text("Remover da playlist");
             if resp.hovered() || rm_resp.hovered() {
                 icons::draw(
                     p,
