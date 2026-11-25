@@ -1221,6 +1221,11 @@ impl App {
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
+        // A playlist não entra no histórico: voltar enquanto ela está aberta é sair dela.
+        if self.active_playlist.take().is_some() {
+            ctx.request_repaint();
+            return;
+        }
         if self.history_idx > 0 {
             self.history_idx -= 1;
             let target = self.history[self.history_idx].clone();
@@ -1599,7 +1604,8 @@ impl App {
         x += 12.0;
 
         // Controles de navegação (Voltar, Avançar, Subir, Atualizar).
-        let can_back = self.history_idx > 0;
+        // Dentro de uma playlist o voltar sai dela (o histórico só guarda pastas).
+        let can_back = self.history_idx > 0 || self.active_playlist.is_some();
         let can_fwd = self.history_idx + 1 < self.history.len();
         let can_up = !self.path.is_empty();
 
