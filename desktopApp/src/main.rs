@@ -59,6 +59,8 @@ enum Msg {
     },
     LoggedOut,
     Failed(String),
+    /// Token salvo recusado: o vault não serve mais, tem que logar de novo.
+    SessionExpired(String),
     Searched(Result<SearchResponse, String>),
     CatalogProgress(usize, usize),
     CatalogReady(Vec<catalog::Entry>),
@@ -201,6 +203,8 @@ struct App {
     reader_rx: std::sync::mpsc::Receiver<ReaderMsg>,
     streams: Vec<external::Stream>,
     player_proxy: Option<external::Stream>,
+    /// Por que a sessão salva caiu, mostrado na tela de login.
+    login_note: Option<String>,
 }
 
 impl App {
@@ -300,6 +304,7 @@ impl App {
             reader_rx,
             streams: Vec::new(),
             player_proxy: None,
+            login_note: None,
         };
         if demo {
             app.phase = Phase::Ready;
@@ -749,6 +754,7 @@ impl App {
                     }
                     Err(e) => Msg::Failed(e.to_string()),
                 },
+                Err(Failure::Session(e)) => Msg::SessionExpired(e),
                 Err(e) => Msg::Failed(e.to_string()),
             },
             Err(e) => Msg::Failed(e.to_string()),
@@ -757,6 +763,7 @@ impl App {
 
     fn login_start(&mut self, ctx: &egui::Context) {
         self.phase = Phase::LoggingIn;
+        self.login_note = None;
         self.spawn(ctx, || {
             let session = match auth::login() {
                 Ok(s) => s,
@@ -774,6 +781,7 @@ impl App {
                     }
                     Err(e) => Msg::Failed(e.to_string()),
                 },
+                Err(Failure::Session(e)) => Msg::SessionExpired(e),
                 Err(e) => Msg::Failed(e.to_string()),
             }
         });
@@ -874,7 +882,7 @@ impl App {
                     Ok((dirs, files)) => Msg::FolderPlan { name, dirs_only, dirs, files },
                     Err(e) => Msg::Failed(e),
                 },
-                Err(e) => Msg::Failed(e),
+                Err(e) => Msg::Failed(e.to_string()),
             };
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -1329,7 +1337,7 @@ impl App {
         };
         self.spawn(ctx, move || match session_client(session) {
             Ok((_, client)) => Msg::Searched(client.search(&q).map_err(|e| e.to_string())),
-            Err(e) => Msg::Searched(Err(e)),
+            Err(e) => Msg::Searched(Err(e.to_string())),
         });
     }
 
@@ -1347,6 +1355,7 @@ impl App {
                 self.path = path;
                 self.phase = Phase::Ready;
                 self.rx = None;
+                self.login_note = None;
                 self.scroll = 0.0;
                 self.selected.clear();
                 if let Some(name) = discord_name {
@@ -1369,6 +1378,16 @@ impl App {
             Msg::LoggedOut => {
                 self.session = None;
                 self.listing = None;
+                self.login_note = None;
+                self.phase = Phase::LoggedOut;
+                self.rx = None;
+            }
+            // Token recusado: jogar fora a sessão salva e cair no login, em vez de repetir o erro.
+            Msg::SessionExpired(e) => {
+                vault::clear();
+                self.session = None;
+                self.listing = None;
+                self.login_note = Some(e);
                 self.phase = Phase::LoggedOut;
                 self.rx = None;
             }
@@ -4382,8 +4401,16 @@ impl App {
                 text(p, pos2(card.left() + 28.0, card.top() + 126.0), "Conclua o login com Discord no navegador.", font(14.0, 400), MUTED());
             }
             Phase::LoggedOut => {
+                let note = self.login_note.clone();
                 text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Entre para acessar o acervo", font(20.0, 600), FOREGROUND());
-                text(p, pos2(card.left() + 28.0, card.top() + 126.0), "O login abre no navegador do sistema via Discord.", font(14.0, 400), MUTED());
+                match &note {
+                    Some(n) => {
+                        text(p, pos2(card.left() + 28.0, card.top() + 126.0), &truncate(n, 52), font(14.0, 400), DESTRUCTIVE());
+                    }
+                    None => {
+                        text(p, pos2(card.left() + 28.0, card.top() + 126.0), "O login abre no navegador do sistema via Discord.", font(14.0, 400), MUTED());
+                    }
+                }
                 let btn = Rect::from_min_size(pos2(card.left() + 28.0, card.bottom() - 64.0), vec2(200.0, 36.0));
                 if primary_button(ui, p, btn, ui.scope_id().with("login"), "Entrar com Discord", true, "Abrir login no navegador").clicked() {
                     self.login_start(ui.ctx());
@@ -4811,9 +4838,40 @@ fn discord_name(session: &Value) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
-fn session_client(session: Value) -> Result<(Value, anitsu::Client), String> {
+/// Falha ao entrar no acervo. `Session` é token recusado: limpar o vault e pedir login de novo,
+/// porque repetir com a mesma sessão salva dá sempre o mesmo erro (o usuário ficava preso no
+/// "Tentar de novo"). O resto (rede, servidor fora) aceita retry.
+enum Failure {
+    Session(String),
+    Other(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Session(e) | Failure::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<Failure> for String {
+    fn from(f: Failure) -> String {
+        f.to_string()
+    }
+}
+
+fn session_client(session: Value) -> Result<(Value, anitsu::Client), Failure> {
     let session = if auth::needs_refresh(&session, auth::now()) {
-        let refreshed = auth::refresh(&session).map_err(|e| e.to_string())?;
+        if session["refresh_token"].as_str().is_none() {
+            return Err(Failure::Session("sessão salva sem refresh_token".to_owned()));
+        }
+        let refreshed = auth::refresh(&session).map_err(|e| {
+            if e.is_auth() {
+                Failure::Session(e.to_string())
+            } else {
+                Failure::Other(e.to_string())
+            }
+        })?;
         if let Ok(text) = serde_json::to_string(&refreshed) {
             let _ = vault::save(&text);
         }
@@ -4821,8 +4879,9 @@ fn session_client(session: Value) -> Result<(Value, anitsu::Client), String> {
     } else {
         session
     };
-    let cookie = auth::cookie_from_session(&session).map_err(|e| e.to_string())?;
-    let client = anitsu::Client::new(anitsu::DEFAULT_BASE, &cookie).map_err(|e| e.to_string())?;
+    let cookie = auth::cookie_from_session(&session).map_err(|e| Failure::Other(e.to_string()))?;
+    let client = anitsu::Client::new(anitsu::DEFAULT_BASE, &cookie)
+        .map_err(|e| Failure::Other(e.to_string()))?;
     Ok((session, client))
 }
 
@@ -6063,6 +6122,16 @@ mod tests {
         assert_eq!(pages, vec!["1.png".to_owned(), "2.png".to_owned(), "10.png".to_owned()]);
         assert_eq!(cbz_page(&path, &pages[2]).unwrap().dimensions(), (2, 2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessao_salva_sem_refresh_token_pede_login() {
+        // Sem isso o app ficava no "Tentar de novo" para sempre com um vault quebrado.
+        match session_client(serde_json::json!({ "access_token": "a" })) {
+            Err(Failure::Session(_)) => {}
+            Err(Failure::Other(e)) => panic!("deveria pedir login, veio erro de rede: {e}"),
+            Ok(_) => panic!("sessão sem refresh_token não deveria montar cliente"),
+        }
     }
 
     #[test]

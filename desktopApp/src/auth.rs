@@ -45,6 +45,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Token recusado pelo servidor: repetir com a mesma sessão salva nunca vai funcionar.
+    pub fn is_auth(&self) -> bool {
+        matches!(self, Error::Denied(_))
+    }
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -321,6 +328,14 @@ mod tests {
         assert_eq!(merged["user"]["id"], "u");
         assert!(merged["expires_at"].as_i64().unwrap() > now());
         assert!(!needs_refresh(&merged, now()));
+    }
+
+    #[test]
+    fn recusa_de_token_nao_pede_retry() {
+        // Só token recusado tira o usuário do app; erro de rede/tempo aceita "tentar de novo".
+        assert!(Error::Denied("Invalid Refresh Token".to_owned()).is_auth());
+        assert!(!Error::Net("timed out".to_owned()).is_auth());
+        assert!(!Error::Shape("sem access_token".to_owned()).is_auth());
     }
 
     #[test]
