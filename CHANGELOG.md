@@ -6,6 +6,48 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 
 ## [Não lançado]
 
+### Adicionado
+
+- **Leitor de mangá `.cbz`**: clicar num capítulo `.cbz` do acervo abre o leitor embutido — página
+  ajustada à janela, ← / → (ou clique na metade esquerda/direita) viram a página e Esc fecha. Só
+  `.cbz`; PDF/EPUB não abrem por enquanto.
+- **"Baixar a pasta" leva áudio e mangá**: a árvore enfileirada agora inclui `.mp3`/`.flac`/… e
+  `.cbz` além dos vídeos, então baixar uma OST ou um mangá deixou de vir vazio. Legendas e imagens
+  soltas continuam de fora.
+- **"Baixar selecionados" funciona**: o botão do rodapé enfileira os itens marcados no checkbox (era
+  desabilitado).
+- **Playlists aceitam áudio**: "Adicionar episódios" e "Adicionar pasta" usam `is_media` (vídeo e
+  áudio).
+
+### Corrigido
+
+- **A busca agora consulta o acervo.** O campo do cabeçalho usa a API do Anitsu e mostra o nome da
+  pasta com o tipo (`anime`, `manga`, `dorama`, `ost`…). Antes quem respondia era a busca local do
+  catálogo (nomes do Jikan), que errava a consulta: `attack on titan` não achava nada e `re:zero`
+  listava "Radiant". Os que casam com a consulta vêm primeiro e o resto fica em "Outros resultados
+  (por aproximação)"; se o servidor falhar ou voltar vazio, o catálogo local cobre a consulta.
+- **O X de remover episódio não some mais ao clicar** (o id do botão colidia com o da playlist na
+  barra lateral, e o hover era perdido junto).
+- **Voltar dentro de uma playlist sai dela** em vez de andar pelas pastas atrás.
+- **Clicar no overlay do player não atravessa mais para a interface** (o clique caía no acervo
+  escondido atrás).
+- **O campo de busca não perde mais o clique para o breadcrumb**: a área de clique do cabeçalho é
+  recortada pelo clip, como manda a regra da §8 do `documentação interna`.
+- **`.cbz` não cai mais no player**: antes o mpv abria o zip como se fosse vídeo.
+- **Vazamento de mpv por episódio**: `Player` agora implementa `Drop` e libera o render context e o
+  handle do mpv.
+- **Fim do episódio com o player fechado não troca de episódio** por trás da interface.
+- **Popover de busca**: mostra "Buscando…" enquanto a resposta não chega, em vez de "Nenhum
+  resultado" e sem exibir a lista da consulta anterior.
+
+### Interno
+
+- Dependência `zip` (só `deflate`) e `image` com `webp`, para o leitor de mangá.
+- `--cbz <caminho na nuvem>` abre o leitor direto; `ANIGUI_SHOT_STATE=search` +
+  `ANIGUI_SHOT_QUERY` capturam a tela de busca.
+- Testes de 52 para 56: extensões de mídia/download, separação dos resultados da busca e leitura de
+  cbz (ordem natural das páginas e filtro de não-imagem).
+
 ### Documentação
 
 - `documentação interna`: documentação de desenvolvimento (arquitetura, módulos, fluxos, persistência, CI,
