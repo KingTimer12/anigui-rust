@@ -50,6 +50,8 @@ struct Api {
     render_create: unsafe extern "C" fn(*mut RenderCtx, Handle, *mut RenderParam) -> c_int,
     render: unsafe extern "C" fn(RenderCtx, *mut RenderParam) -> c_int,
     render_set_update: unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void),
+    render_free: unsafe extern "C" fn(RenderCtx),
+    terminate_destroy: unsafe extern "C" fn(Handle),
 }
 
 unsafe impl Send for Api {}
@@ -137,6 +139,8 @@ fn build_api(lib: libloading::Library) -> Result<Api, String> {
         render_create: f!("mpv_render_context_create", unsafe extern "C" fn(*mut RenderCtx, Handle, *mut RenderParam) -> c_int),
         render: f!("mpv_render_context_render", unsafe extern "C" fn(RenderCtx, *mut RenderParam) -> c_int),
         render_set_update: f!("mpv_render_context_set_update_callback", unsafe extern "C" fn(RenderCtx, Option<extern "C" fn(*mut c_void)>, *mut c_void)),
+        render_free: f!("mpv_render_context_free", unsafe extern "C" fn(RenderCtx)),
+        terminate_destroy: f!("mpv_terminate_destroy", unsafe extern "C" fn(Handle)),
     })
 }
 
@@ -449,6 +453,22 @@ impl Player {
 
     pub fn stop(&self) {
         self.command(&["stop"]);
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Sem isto cada troca de episódio deixava um mpv vivo (threads + render context).
+        unsafe {
+            if !self.render_ctx.is_null() {
+                (self.api.render_free)(self.render_ctx);
+                self.render_ctx = std::ptr::null_mut();
+            }
+            if !self.handle.is_null() {
+                (self.api.terminate_destroy)(self.handle);
+                self.handle = std::ptr::null_mut();
+            }
+        }
     }
 }
 
