@@ -1862,6 +1862,9 @@ impl App {
                 cx += sep_w + 6.0;
                 let tw = text_width_p(cp, seg, font(14.0, 500));
                 let hit = Rect::from_min_size(pos2(cx, cy - 16.0), vec2(tw + 8.0, 32.0));
+                // O texto é recortado no crumb_max_x, mas o retângulo de clique não: sem este
+                // intersect o último segmento come o clique da caixa de busca ao lado.
+                let hit = hit.intersect(cp.clip_rect());
                 let resp = ui.interact(hit, ui.scope_id().with(("hdr-crumb", acc.clone())), Sense::click());
                 let is_last = acc == self.path;
                 let col = if is_last {
