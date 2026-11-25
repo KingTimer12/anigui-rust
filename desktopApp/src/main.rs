@@ -324,6 +324,11 @@ impl App {
                 app.catalog_mode = false;
                 app.active_playlist = app.playlists.playlists.first().map(|p| p.id);
             }
+            Ok("search") => {
+                app.query = std::env::var("ANIGUI_SHOT_QUERY").unwrap_or_else(|_| "re:zero".to_owned());
+                app.search_page = true;
+                app.scroll = 0.0;
+            }
             Ok("settings") => {
                 app.settings_backup = Some(app.settings.clone());
                 app.modal = Some(Modal::Settings);
@@ -2908,33 +2913,93 @@ impl App {
 
     fn search_results(&mut self, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect) {
         let q = self.query.trim().to_owned();
-        let hits: Vec<catalog::Entry> = if !self.search_hits.is_empty() {
-            self.search_hits.clone()
-        } else if let Some(server) = &self.search {
-            server
-                .results
-                .iter()
-                .map(|r| {
-                    let (path, name) = match r.path.rsplit_once('/') {
-                        Some((parent, name)) => (parent.to_owned(), name.to_owned()),
-                        None => (String::new(), r.path.clone()),
-                    };
-                    catalog::Entry { name, path, title: r.name.clone(), ..catalog::Entry::default() }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let label = format!("Mostrando {} resultados filtrados para \"{q}\"", hits.len());
-        text(p, pos2(rect.left(), rect.top() + 4.0), &label, font(13.0, 500), MUTED());
         let back = Rect::from_min_size(pos2(rect.right() - 132.0, rect.top()), vec2(132.0, 30.0));
         if secondary_button(ui, p, back, ui.scope_id().with("search-back"), "Voltar às pastas", true, "Limpar busca").clicked() {
             self.search_page = false;
             return;
         }
-        let grid = Rect::from_min_max(pos2(rect.left(), rect.top() + 42.0), rect.max);
-        self.catalog_grid(ui, p, grid, &hits);
+
+        // Fallback do catálogo local: grade com capas, como sempre foi.
+        if !self.search_hits.is_empty() {
+            let hits = self.search_hits.clone();
+            let label = format!("{} no catálogo local para \"{q}\"", hits.len());
+            text(p, pos2(rect.left(), rect.top() + 4.0), &label, font(13.0, 500), MUTED());
+            let grid = Rect::from_min_max(pos2(rect.left(), rect.top() + 42.0), rect.max);
+            self.catalog_grid(ui, p, grid, &hits);
+            return;
+        }
+
+        // Resultado do servidor: linha por pasta, com o tipo, exatos primeiro.
+        let (rows, split): (Vec<(String, String, String, bool)>, usize) = match &self.search {
+            Some(server) => {
+                let (matched, others) = split_hits(&server.results, &q);
+                let rows = matched
+                    .iter()
+                    .map(|r| (r.kind.clone(), r.name.clone(), r.path.clone(), true))
+                    .chain(others.iter().map(|r| (r.kind.clone(), r.name.clone(), r.path.clone(), false)))
+                    .collect();
+                (rows, matched.len())
+            }
+            None => (Vec::new(), 0),
+        };
+
+        if rows.is_empty() {
+            let msg = if self.search_loading { "Buscando…" } else { "Nenhum resultado encontrado" };
+            centered(p, rect.center().x, rect.top() + 60.0, msg);
+            return;
+        }
+
+        let has_others = split > 0 && split < rows.len();
+        let label = if has_others {
+            format!(
+                "{} resultados para \"{q}\" — {split} casam e {} são aproximados",
+                rows.len(),
+                rows.len() - split
+            )
+        } else {
+            format!("{} resultados para \"{q}\"", rows.len())
+        };
+        text(p, pos2(rect.left(), rect.top() + 4.0), &label, font(13.0, 500), MUTED());
+
+        let list = Rect::from_min_max(pos2(rect.left(), rect.top() + 34.0), rect.max);
+        let row_h = 46.0;
+        let group_h = if has_others { 30.0 } else { 0.0 };
+        let content_h = rows.len() as f32 * row_h + group_h + 8.0;
+        self.content_h = content_h;
+        self.handle_scroll(ui, list, (content_h - list.height()).max(0.0));
+
+        let clipped = p.with_clip_rect(p.clip_rect().intersect(list));
+        let cp = &clipped;
+        let mut y = list.top() - self.scroll;
+        let mut navigate = None;
+        for (i, (kind, name, path, matched)) in rows.iter().enumerate() {
+            if i == split && has_others {
+                y += group_h;
+                text(cp, pos2(list.left() + 4.0, y - group_h + 8.0), "Outros resultados (por aproximação)", font(12.0, 600), MUTED());
+            }
+            let row = Rect::from_min_size(pos2(list.left(), y), vec2(list.width(), row_h - 6.0));
+            y += row_h;
+            if !list.intersects(row) {
+                continue;
+            }
+            let resp = ui.interact(row.intersect(list), ui.scope_id().with(("srv-hit", i)), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(row, CornerRadius::same(RADIUS_CONTROL), SECONDARY_HALF());
+            }
+            let kw = text_width_p(cp, kind, font(10.0, 700));
+            let badge = Rect::from_min_size(pos2(row.left() + 8.0, row.center().y - 9.0), vec2(kw + 12.0, 18.0));
+            p.rect_filled(badge, CornerRadius::same(5), SURFACE_ELEVATED());
+            text(cp, pos2(badge.left() + 6.0, badge.center().y - 7.0), kind, font(10.0, 700), if *matched { PRIMARY() } else { MUTED() });
+            let text_x = badge.right() + 10.0;
+            text(cp, pos2(text_x, row.top() + 4.0), name, font(14.0, 600), if *matched { FOREGROUND() } else { MUTED() });
+            text(cp, pos2(text_x, row.top() + 22.0), path, font(11.0, 400), MUTED());
+            if resp.clicked() {
+                navigate = Some(path.clone());
+            }
+        }
+        if let Some(path) = navigate {
+            self.go(ui.ctx(), path);
+        }
     }
 
     fn catalog_grid(&mut self, ui: &mut egui::Ui, p: &egui::Painter, clip: Rect, entries: &[catalog::Entry]) {
