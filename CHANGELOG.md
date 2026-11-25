@@ -21,6 +21,16 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 
 ### Corrigido
 
+- **"libmpv não encontrado" quando o app era aberto de outra pasta.** A procura do libmpv olhava a
+  pasta do exe e o **diretório atual**; um exe em `target/release` só achava o `libmpv-2.dll` quando
+  o app era iniciado da raiz do repositório. Agora ele procura também até três pastas acima do exe,
+  então `target/debug` e `target/release` acham o `desktopApp/libmpv-2.dll` de qualquer lugar. Para
+  um exe copiado para fora do projeto, mantenha o `libmpv-2.dll` ao lado dele ou defina
+  `ANIGUI_LIBMPV`.
+- **O player agora diz por que não abriu.** Erros do mpv (TLS, HTTP, codec) viram aviso no rodapé e
+  linha no `stderr` em vez de um player parado em `00:00` sem explicação.
+- **`ytdl` desligado no player embutido**: a URL da nuvem é `/api/download?path=…` (sem extensão no
+  caminho) e o mpv entregava o link ao yt-dlp, que falhava e enchia o log de erro.
 - **A busca agora consulta o acervo.** O campo do cabeçalho usa a API do Anitsu e mostra o nome da
   pasta com o tipo (`anime`, `manga`, `dorama`, `ost`…). Antes quem respondia era a busca local do
   catálogo (nomes do Jikan), que errava a consulta: `attack on titan` não achava nada e `re:zero`
