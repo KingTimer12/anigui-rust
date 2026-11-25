@@ -1400,8 +1400,13 @@ impl App {
         let full = ui.max_rect();
         painter.rect_filled(full, CornerRadius::ZERO, BACKGROUND());
 
-        let has_overlay =
-            self.show_connect_modal() || self.modal.is_some() || self.folder_confirm.is_some() || self.pl_delete.is_some();
+        // Player aberto também é overlay: sem isto, clicar fora do card navega por acidente.
+        let player_open = self.player.is_some() && !self.player_hidden;
+        let has_overlay = self.show_connect_modal()
+            || self.modal.is_some()
+            || self.folder_confirm.is_some()
+            || self.pl_delete.is_some()
+            || player_open;
 
         let (browser_rect, transfer_rect) = if full.width() < 960.0 {
             let transfer_h = 200.0_f32.min((full.height() - 48.0) * 0.35).max(140.0);
