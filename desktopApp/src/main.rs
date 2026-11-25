@@ -3374,11 +3374,18 @@ impl App {
         rx -= dl_w;
         let dl_rect = Rect::from_min_size(pos2(rx, cy - 18.0), vec2(dl_w, 36.0));
         let dl_tip = if sel_count > 0 {
-            "Download em lote em breve — clique em um arquivo para baixar"
+            "Baixar os marcados: entram na fila de downloads"
         } else {
-            "Selecione itens (download em lote em breve)"
+            "Marque itens no checkbox para baixar em lote"
         };
-        let _ = primary_button(ui, p, dl_rect, ui.scope_id().with("bulk-dl"), "Baixar selecionados", false, dl_tip);
+        if primary_button(ui, p, dl_rect, ui.scope_id().with("bulk-dl"), "Baixar selecionados", sel_count > 0, dl_tip)
+            .clicked()
+        {
+            let items = self.selected_items();
+            for item in items {
+                self.start_download(ui.ctx(), item.path, item.name, item.size);
+            }
+        }
 
         if sel_count > 0 {
             let items = self.selected_items();
