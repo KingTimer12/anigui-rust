@@ -195,6 +195,10 @@ struct App {
     player_controls_at: f64,
     track_menu: Option<String>,
     pending_play: Option<String>,
+    pending_read: Option<String>,
+    reader: Option<Reader>,
+    reader_tx: std::sync::mpsc::Sender<ReaderMsg>,
+    reader_rx: std::sync::mpsc::Receiver<ReaderMsg>,
     streams: Vec<external::Stream>,
 }
 
@@ -205,6 +209,7 @@ impl App {
         install(&cc.egui_ctx);
         let catalog_mode = settings.catalog;
         let (cover_tx, cover_rx) = std::sync::mpsc::channel();
+        let (reader_tx, reader_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             frames_left,
             screenshot_sent: false,
@@ -288,6 +293,10 @@ impl App {
             player_controls_at: 0.0,
             track_menu: None,
             pending_play: None,
+            pending_read: None,
+            reader: None,
+            reader_tx,
+            reader_rx,
             streams: Vec::new(),
         };
         if demo {
@@ -311,6 +320,9 @@ impl App {
         }
         if let Some(path) = arg_value(&args, "--play-remote") {
             app.pending_play = Some(path);
+        }
+        if let Some(path) = arg_value(&args, "--cbz") {
+            app.pending_read = Some(path);
         }
         // Captura das imagens do README: estado inicial forçado por ANIGUI_SHOT_STATE.
         match std::env::var("ANIGUI_SHOT_STATE").as_deref() {
@@ -781,9 +793,13 @@ impl App {
 
     /// Abre um episódio sem mexer na fila: usado pela própria fila.
     fn open_remote(&mut self, ctx: &egui::Context, remote: String, title: String) {
-        // Só vídeo/áudio vão para o player. Mangá (cbz/epub/pdf) no mpv abria lixo do zip.
+        // Mangá abre no leitor próprio; o resto do não-mídia não tem como abrir.
+        if ext_of(&title) == "cbz" {
+            self.open_reader(ctx, remote, title);
+            return;
+        }
         if !is_media(&title) {
-            self.player_error = Some("não abre no player: leitor de mangá (cbz/epub/pdf) ainda não existe".to_owned());
+            self.player_error = Some("não abre: só vídeo, áudio e mangá .cbz".to_owned());
             return;
         }
         if self.external_play(None, Some(&remote), &title) {
@@ -1329,6 +1345,10 @@ impl App {
                     let title = remote.rsplit('/').next().unwrap_or("Player").to_owned();
                     self.open_player(ctx, remote, title);
                 }
+                if let Some(remote) = self.pending_read.take() {
+                    let title = remote.rsplit('/').next().unwrap_or("Mangá").to_owned();
+                    self.open_reader(ctx, remote, title);
+                }
             }
             Msg::LoggedOut => {
                 self.session = None;
@@ -1383,6 +1403,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_reader(ctx);
         let Some(rx) = &self.rx else { return };
         match rx.try_recv() {
             Ok(msg) => self.apply(ctx, msg),
@@ -1413,13 +1434,33 @@ impl App {
         let full = ui.max_rect();
         painter.rect_filled(full, CornerRadius::ZERO, BACKGROUND());
 
+        // Leitor de mangá: teclado (Esc fecha, setas viram página).
+        if self.reader.is_some() {
+            let (esc, prev, next) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                )
+            });
+            let index = self.reader.as_ref().map(|r| r.index).unwrap_or(0);
+            if esc {
+                self.close_reader();
+            } else if prev {
+                self.reader_goto(ui.ctx(), index.saturating_sub(1));
+            } else if next {
+                self.reader_goto(ui.ctx(), index + 1);
+            }
+        }
+
         // Player aberto também é overlay: sem isto, clicar fora do card navega por acidente.
         let player_open = self.player.is_some() && !self.player_hidden;
         let has_overlay = self.show_connect_modal()
             || self.modal.is_some()
             || self.folder_confirm.is_some()
             || self.pl_delete.is_some()
-            || player_open;
+            || player_open
+            || self.reader.is_some();
 
         let (browser_rect, transfer_rect) = if full.width() < 960.0 {
             let transfer_h = 200.0_f32.min((full.height() - 48.0) * 0.35).max(140.0);
@@ -1460,6 +1501,7 @@ impl App {
             self.other_modal(ui, &painter, full, modal);
         }
         self.player_overlay(ui, &painter, full);
+        self.reader_overlay(ui, &painter, full);
         self.pending_confirm(ui, &painter, full);
         self.ctx_menu_ui(ui, &painter, full);
 
@@ -2999,6 +3041,151 @@ impl App {
         }
         if let Some(path) = navigate {
             self.go(ui.ctx(), path);
+        }
+    }
+
+    /// Abre um cbz do acervo: baixa uma vez para o cache e mostra a primeira página.
+    fn open_reader(&mut self, ctx: &egui::Context, remote: String, title: String) {
+        let Some(session) = self.session.clone() else {
+            self.player_error = Some("sessão expirada: entre de novo para abrir o mangá".to_owned());
+            return;
+        };
+        self.player = None;
+        // shortcut: o cache guarda um cbz inteiro por capítulo e nunca é limpo; limpar quando começar a incomodar.
+        let file = reader_cache_dir().join(safe_name(&title));
+        self.reader = Some(Reader {
+            title,
+            file: file.clone(),
+            pages: Vec::new(),
+            index: 0,
+            status: ReaderStatus::Loading,
+            texture: None,
+        });
+        let tx = self.reader_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = (|| -> Result<ReaderMsg, String> {
+                std::fs::create_dir_all(reader_cache_dir())
+                    .map_err(|e| format!("pasta do leitor: {e}"))?;
+                if !file.exists() {
+                    let (_, client) = session_client(session)?;
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let pause = std::sync::atomic::AtomicBool::new(false);
+                    client
+                        .download(&remote, &file, &mut |_, _| {}, &cancel, &pause)
+                        .map_err(|e| e.to_string())?;
+                }
+                let pages = cbz_pages(&file)?;
+                let image = cbz_page(&file, &pages[0])?;
+                Ok(ReaderMsg::Opened { pages, image })
+            })();
+            let _ = tx.send(msg.unwrap_or_else(ReaderMsg::Failed));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn close_reader(&mut self) {
+        self.reader = None;
+    }
+
+    fn reader_goto(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(reader) = &mut self.reader else { return };
+        if reader.pages.is_empty() || index >= reader.pages.len() || index == reader.index {
+            return;
+        }
+        reader.index = index;
+        reader.status = ReaderStatus::Loading;
+        let name = reader.pages[index].clone();
+        let file = reader.file.clone();
+        let tx = self.reader_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match cbz_page(&file, &name) {
+                Ok(image) => ReaderMsg::Page { index, image },
+                Err(e) => ReaderMsg::Failed(e),
+            };
+            let _ = tx.send(msg);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_reader(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.reader_rx.try_recv() {
+            let Some(reader) = &mut self.reader else { continue };
+            let title = reader.title.clone();
+            match msg {
+                ReaderMsg::Opened { pages, image } => {
+                    reader.texture = Some(texture_from(ctx, &format!("cbz-{title}"), &image));
+                    reader.pages = pages;
+                    reader.index = 0;
+                    reader.status = ReaderStatus::Ready;
+                }
+                ReaderMsg::Page { index, image } => {
+                    if index == reader.index {
+                        reader.texture =
+                            Some(texture_from(ctx, &format!("cbz-{title}-{index}"), &image));
+                        reader.status = ReaderStatus::Ready;
+                    }
+                }
+                ReaderMsg::Failed(e) => {
+                    reader.status = ReaderStatus::Failed(e);
+                    reader.texture = None;
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn reader_overlay(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
+        let Some(reader) = &self.reader else { return };
+        let title = reader.title.clone();
+        let tex = reader.texture.clone();
+        let counter = if reader.pages.is_empty() {
+            "carregando…".to_owned()
+        } else {
+            format!("{} / {}", reader.index + 1, reader.pages.len())
+        };
+        let error = match &reader.status {
+            ReaderStatus::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
+        p.rect_filled(full, CornerRadius::ZERO, Color32::from_rgb(9, 9, 12));
+
+        let bar = Rect::from_min_size(full.min, vec2(full.width(), 46.0));
+        p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgb(14, 14, 18));
+        text(p, pos2(bar.left() + 18.0, bar.center().y - 9.0), &title, font(13.5, 600), FOREGROUND());
+        text(p, pos2(bar.center().x, bar.center().y - 9.0), &counter, font(13.0, 500), MUTED());
+        let close = Rect::from_min_size(pos2(bar.right() - 46.0, bar.center().y - 15.0), vec2(30.0, 30.0));
+        let close_clicked =
+            icon_button(ui, p, close, ui.scope_id().with("reader-close"), Icon::X, FOREGROUND(), true, "Fechar (Esc)").clicked();
+
+        let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
+        if let Some(tex) = &tex {
+            let size = tex.size_vec2();
+            let scale = (body.width() / size.x).min(body.height() / size.y).min(1.0);
+            let target = Rect::from_center_size(body.center(), size * scale);
+            p.image(tex.id(), target, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else if let Some(err) = &error {
+            let x = body.center().x - text_width_p(p, err, font(13.0, 500)) / 2.0;
+            text(p, pos2(x, body.center().y), err, font(13.0, 500), Color32::from_rgb(220, 120, 120));
+        } else {
+            let msg = "Abrindo mangá…";
+            let x = body.center().x - text_width_p(p, msg, font(13.0, 500)) / 2.0;
+            text(p, pos2(x, body.center().y), msg, font(13.0, 500), MUTED());
+        }
+
+        // Metade esquerda volta página, metade direita avança.
+        let half_l = Rect::from_min_max(body.min, pos2(body.center().x, body.max.y));
+        let half_r = Rect::from_min_max(pos2(body.center().x, body.min.y), body.max);
+        let index = self.reader.as_ref().map(|r| r.index).unwrap_or(0);
+        if ui.interact(half_l, ui.scope_id().with("reader-prev"), Sense::click()).clicked() {
+            self.reader_goto(ui.ctx(), index.saturating_sub(1));
+        }
+        if ui.interact(half_r, ui.scope_id().with("reader-next"), Sense::click()).clicked() {
+            self.reader_goto(ui.ctx(), index + 1);
+        }
+        if close_clicked {
+            self.close_reader();
         }
     }
 
@@ -4677,6 +4864,72 @@ fn split_hits<'a>(
     (matched, others)
 }
 
+// ---------------------------------------------------------------- leitor de mangá (.cbz)
+
+enum ReaderMsg {
+    Opened { pages: Vec<String>, image: image::RgbaImage },
+    Page { index: usize, image: image::RgbaImage },
+    Failed(String),
+}
+
+enum ReaderStatus {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+struct Reader {
+    title: String,
+    file: std::path::PathBuf,
+    pages: Vec<String>,
+    index: usize,
+    status: ReaderStatus,
+    texture: Option<egui::TextureHandle>,
+}
+
+/// Cache dos cbz abertos no leitor (não é a pasta de downloads do usuário).
+fn reader_cache_dir() -> std::path::PathBuf {
+    vault::data_dir().join("leitor")
+}
+
+/// Nomes das páginas de imagem dentro do cbz, em ordem natural (1, 2, 10).
+fn cbz_pages(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("cbz inválido: {e}"))?;
+    let mut names = Vec::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_owned();
+        if matches!(ext_of(&name).as_str(), "jpg" | "jpeg" | "png" | "webp")
+            && !name.starts_with("__MACOSX")
+        {
+            names.push(name);
+        }
+    }
+    names.sort_by(|a, b| natural_cmp(a, b));
+    if names.is_empty() {
+        return Err("cbz sem imagens dentro".to_owned());
+    }
+    Ok(names)
+}
+
+fn cbz_page(path: &std::path::Path, name: &str) -> Result<image::RgbaImage, String> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("cbz inválido: {e}"))?;
+    let mut entry = zip.by_name(name).map_err(|e| format!("página {name}: {e}"))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(image::load_from_memory(&bytes)
+        .map_err(|e| format!("página {name}: {e}"))?
+        .to_rgba8())
+}
+
+fn texture_from(ctx: &egui::Context, name: &str, image: &image::RgbaImage) -> egui::TextureHandle {
+    let size = [image.width() as usize, image.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    ctx.load_texture(name, color, egui::TextureOptions::LINEAR)
+}
+
 /// Extensão em minúsculas, sem o ponto (`Ep 01.MKV` -> `mkv`).
 fn ext_of(name: &str) -> String {
     name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
@@ -5754,6 +6007,35 @@ mod tests {
         assert!(is_downloadable("Vol. 11 Ch. 106.cbz"));
         assert!(!is_downloadable("legenda.srt"));
         assert!(!is_downloadable("capa.jpg"));
+    }
+
+    #[test]
+    fn cbz_pages_come_in_natural_order_and_skip_non_images() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("anigui-cbz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("teste.cbz");
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for name in ["10.png", "2.png", "1.png", "leia.txt"] {
+            zw.start_file(name, opts).unwrap();
+            let body: &[u8] = if name.ends_with(".png") { &png } else { b"nao e imagem" };
+            zw.write_all(body).unwrap();
+        }
+        zw.finish().unwrap();
+
+        let pages = cbz_pages(&path).unwrap();
+        assert_eq!(pages, vec!["1.png".to_owned(), "2.png".to_owned(), "10.png".to_owned()]);
+        assert_eq!(cbz_page(&path, &pages[2]).unwrap().dimensions(), (2, 2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
