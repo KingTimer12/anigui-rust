@@ -255,8 +255,16 @@ jobs:
         run: |
           tar -czf "AniGUI-rust-macos-${{ matrix.arch }}.app.tar.gz" -C dist AniGUI.app
           mkdir -p dmg && cp -R dist/AniGUI.app dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname AniGUI -srcfolder dmg -ov -format UDZO \
-            "AniGUI-rust-macos-${{ matrix.arch }}.dmg"
+          # O runner do macOS às vezes devolve "hdiutil: create failed - Resource busy" (volume
+          # preso de um job anterior); a criação é idempotente, então vale tentar de novo.
+          for i in 1 2 3 4 5; do
+            if hdiutil create -volname AniGUI -srcfolder dmg -ov -format UDZO \
+              "AniGUI-rust-macos-${{ matrix.arch }}.dmg"; then break; fi
+            echo "hdiutil falhou na tentativa $i; tentando de novo"
+            hdiutil detach /Volumes/AniGUI 2>/dev/null || true
+            sleep 10
+          done
+          test -f "AniGUI-rust-macos-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
