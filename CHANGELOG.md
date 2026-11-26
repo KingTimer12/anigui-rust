@@ -4,7 +4,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
-## [Não lançado]
+## [0.5.6] — 2026-11-26
 
 ### Adicionado
 
@@ -18,9 +18,29 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
   desabilitado).
 - **Playlists aceitam áudio**: "Adicionar episódios" e "Adicionar pasta" usam `is_media` (vídeo e
   áudio).
+- **Login: "Copiar link" na tela de espera.** Se o navegador não abrir, o link de autorização fica
+  visível para copiar e colar — o app segue esperando o callback, então o login conclui igual.
 
 ### Corrigido
 
+- **O player não tocava mais nada remoto.** O `libmpv-2.dll` empacotado não traz CA store no Windows,
+  então qualquer HTTPS falhava com `SSL peer certificate or SSH remote key was not OK` — não era a
+  nuvem. O player embutido agora passa pelo proxy HTTP local que já existia para MPV/VLC externo: o
+  mpv fala HTTP em `127.0.0.1` e quem valida o TLS é o reqwest.
+- **Episódio terminava em `00:00` preto e a fila não andava.** Com `keep-open=no` o mpv descarrega o
+  arquivo no fim e a propriedade `eof-reached` some junto (medido: `None` no instante do fim), então
+  o app nunca via o fim. Agora o fim vem do evento `end-file` (motivo EOF) e a playlist anda sozinha,
+  inclusive em áudio.
+- **Login não abria o navegador e ficava em "Aguardando autorização".** O crate `webbrowser` executa
+  a linha de comando da associação do protocolo `http` (não a do URL) e pode devolver sucesso sem
+  abrir nada; `cmd /c start` corta o URL no `&`. Agora abre por `rundll32 url.dll,FileProtocolHandler`,
+  que entrega o link inteiro.
+- **"refresh recusado" prendia o app no erro.** Token recusado pelo servidor agora apaga a sessão
+  salva (`vault`), descarta a sessão em memória e volta para o login com o motivo na tela, em vez de
+  oferecer só "Tentar de novo" para sempre.
+- **Aviso de erro falso no player** (`element 0x… not found`): era log de nível error do demuxer de
+  MKV num arquivo que tocava normal, e qualquer linha assim virava toast. O aviso agora só sai quando
+  o `end-file` diz que falhou, e mostra a causa (ex.: o motivo do TLS).
 - **"libmpv não encontrado" quando o app era aberto de outra pasta.** A procura do libmpv olhava a
   pasta do exe e o **diretório atual**; um exe em `target/release` só achava o `libmpv-2.dll` quando
   o app era iniciado da raiz do repositório. Agora ele procura também até três pastas acima do exe,
@@ -55,8 +75,11 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 - Dependência `zip` (só `deflate`) e `image` com `webp`, para o leitor de mangá.
 - `--cbz <caminho na nuvem>` abre o leitor direto; `ANIGUI_SHOT_STATE=search` +
   `ANIGUI_SHOT_QUERY` capturam a tela de busca.
-- Testes de 52 para 56: extensões de mídia/download, separação dos resultados da busca e leitura de
-  cbz (ordem natural das páginas e filtro de não-imagem).
+- `auth::login` virou `login_begin` + `login_wait`, para a URL de autorização existir na UI enquanto
+  o callback é aguardado (botão "Copiar link").
+- Testes de 52 para 58: extensões de mídia/download, separação dos resultados da busca, leitura de
+  cbz (ordem natural das páginas e filtro de não-imagem), token recusado pedindo login e sessão
+  salva sem `refresh_token`.
 
 ### Documentação
 
@@ -65,7 +88,7 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 - `CHANGELOG.md`: histórico de versões que antes só existia nas notas do GitHub.
 - `THIRD-PARTY.md`: corrige o build do libmpv em uso (2026-11-22, x64 e ARM64, com SHA-256 de cada
   arquivo) e documenta o libmpv/dependências embutidos nos pacotes de macOS e Linux.
-- Capturas do README regeradas com a UI da 0.5.5 (acervo, lista, catálogo, playlist,
+- Capturas do README regeradas com a UI da 0.5.6 (acervo, lista, catálogo, playlist,
   configurações, sobre e player).
 
 ### Interno

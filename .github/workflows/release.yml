@@ -280,11 +280,13 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           generate_release_notes: true
           body: |
-            **Novidades na 0.5.5**
+            **Novidades na 0.5.6**
 
-            - **macOS: o player embutido funciona.** As funções OpenGL agora vêm do `OpenGL.framework` e o `.app` passou a levar todas as dependências do libmpv — antes faltavam 6 e o player só abria em Mac com Homebrew instalado.
-            - O bundle do macOS é validado no build: se faltar uma dylib ou sobrar algum caminho para fora do `.app`, a release falha em vez de sair verde.
-            - Quando o player embutido não carrega, o aviso indica o **MPV** ou o **VLC** externo.
+            - **O player embutido voltou a tocar o acervo.** O `libmpv` empacotado não tem CA store no Windows, então qualquer HTTPS do player morria em `SSL peer certificate or SSH remote key was not OK`. Agora o player passa pelo **proxy local** do app (o mesmo dos players externos): o mpv fala HTTP e quem valida o TLS é o reqwest.
+            - **Fim do episódio em `00:00` preto.** O fim do arquivo agora vem do evento `end-file` do mpv (a propriedade `eof-reached` desaparece quando o arquivo é descarregado), e a playlist avança sozinha — inclusive em áudio.
+            - **Login mais confiável.** O navegador abre por `rundll32 url.dll,FileProtocolHandler`, que entrega o link inteiro; se ele não abrir, a tela de espera mostra o link com **Copiar link**. Token recusado agora apaga a sessão salva e volta para o login com o motivo, em vez de só repetir o erro.
+            - **Fim do aviso de erro falso** (`element 0x… not found`): log de demuxer em arquivo que toca normal não vira mais toast — o aviso só sai quando a carga realmente falha.
+            - Também nesta versão: leitor de mangá `.cbz`, "Baixar a pasta" levando áudio e mangá, "Baixar selecionados" e playlists aceitando áudio.
 
             **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`. Todos levam o `libmpv-2.dll` junto.
 
