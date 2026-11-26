@@ -82,22 +82,51 @@ pub fn authorize_url(challenge: &str) -> String {
     url.into()
 }
 
-/// Bloqueia até o navegador voltar no callback. Deve rodar fora da thread da UI.
-pub fn login() -> Result<Value, Error> {
-    login_with_opener(|url| webbrowser::open(url).map_err(|e| Error::Browser(e.to_string())))
-}
-
-/// Igual a `login`, mas permite abrir a URL por outro meio (teste manual/CI).
-pub fn login_with_opener(open: impl FnOnce(&str) -> Result<(), Error>) -> Result<Value, Error> {
+/// Prepara o login: porta do callback, URL de autorização e verifier do PKCE.
+pub fn login_begin() -> Result<(TcpListener, String, String), Error> {
     let listener = TcpListener::bind("127.0.0.1:3000").map_err(|_| Error::PortBusy)?;
     listener.set_nonblocking(true).map_err(|e| Error::Net(e.to_string()))?;
-
     let (verifier, challenge) = pkce_pair();
     let url = authorize_url(&challenge);
-    open(&url)?;
+    Ok((listener, url, verifier))
+}
 
-    let code = wait_for_code(&listener)?;
-    exchange(&code, &verifier)
+/// Espera o navegador voltar no callback e troca o código pela sessão.
+pub fn login_wait(listener: &TcpListener, verifier: &str) -> Result<Value, Error> {
+    let code = wait_for_code(listener)?;
+    exchange(&code, verifier)
+}
+
+/// Igual a `login_wait`, mas abre a URL por um meio próprio (teste manual/CI).
+pub fn login_with_opener(open: impl FnOnce(&str) -> Result<(), Error>) -> Result<Value, Error> {
+    let (listener, url, verifier) = login_begin()?;
+    open(&url)?;
+    login_wait(&listener, &verifier)
+}
+
+/// Abre a URL no navegador padrão.
+///
+/// No Windows vai por `rundll32 url.dll,FileProtocolHandler`, que roda em outro processo e entrega
+/// o URL inteiro (com `?`/`&`) ao handler padrão. As alternativas falharam medidas nesta máquina:
+/// o crate `webbrowser` executa a linha de comando da associação do protocolo `http` e não abre
+/// nada (mas devolve Ok, deixando o login parado em "Aguardando autorização"); `ShellExecuteW`
+/// daqui devolveu 42 sem abrir; e `cmd /c start` corta o URL no `&`.
+pub fn open_url(url: &str) -> Result<(), Error> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| Error::Browser(e.to_string()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        webbrowser::open(url).map(|_| ()).map_err(|e| Error::Browser(e.to_string()))
+    }
 }
 
 fn wait_for_code(listener: &TcpListener) -> Result<String, Error> {

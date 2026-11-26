@@ -205,6 +205,8 @@ struct App {
     player_proxy: Option<external::Stream>,
     /// Por que a sessão salva caiu, mostrado na tela de login.
     login_note: Option<String>,
+    /// URL de autorização em andamento, para copiar se o navegador não abrir.
+    login_url: Option<String>,
 }
 
 impl App {
@@ -305,6 +307,7 @@ impl App {
             streams: Vec::new(),
             player_proxy: None,
             login_note: None,
+            login_url: None,
         };
         if demo {
             app.phase = Phase::Ready;
@@ -764,8 +767,20 @@ impl App {
     fn login_start(&mut self, ctx: &egui::Context) {
         self.phase = Phase::LoggingIn;
         self.login_note = None;
-        self.spawn(ctx, || {
-            let session = match auth::login() {
+        let (listener, url, verifier) = match auth::login_begin() {
+            Ok(v) => v,
+            Err(e) => {
+                self.phase = Phase::Error(e.to_string());
+                return;
+            }
+        };
+        // Fica na tela de espera para dar para copiar o link se o navegador não abrir.
+        self.login_url = Some(url.clone());
+        self.spawn(ctx, move || {
+            if let Err(e) = auth::open_url(&url) {
+                eprintln!("login: {e}");
+            }
+            let session = match auth::login_wait(&listener, &verifier) {
                 Ok(s) => s,
                 Err(e) => return Msg::Failed(e.to_string()),
             };
@@ -1356,6 +1371,7 @@ impl App {
                 self.phase = Phase::Ready;
                 self.rx = None;
                 self.login_note = None;
+                self.login_url = None;
                 self.scroll = 0.0;
                 self.selected.clear();
                 if let Some(name) = discord_name {
@@ -1379,6 +1395,7 @@ impl App {
                 self.session = None;
                 self.listing = None;
                 self.login_note = None;
+                self.login_url = None;
                 self.phase = Phase::LoggedOut;
                 self.rx = None;
             }
@@ -1388,10 +1405,12 @@ impl App {
                 self.session = None;
                 self.listing = None;
                 self.login_note = Some(e);
+                self.login_url = None;
                 self.phase = Phase::LoggedOut;
                 self.rx = None;
             }
             Msg::Failed(e) => {
+                self.login_url = None;
                 if e.contains("HTTP 401") {
                     vault::clear();
                     self.session = None;
@@ -4399,6 +4418,14 @@ impl App {
             Phase::LoggingIn => {
                 text(p, pos2(card.left() + 28.0, card.top() + 94.0), "Aguardando autorização", font(20.0, 600), FOREGROUND());
                 text(p, pos2(card.left() + 28.0, card.top() + 126.0), "Conclua o login com Discord no navegador.", font(14.0, 400), MUTED());
+                // Navegador que não abre não pode travar o login: o link fica aqui para copiar.
+                if let Some(url) = self.login_url.clone() {
+                    text(p, pos2(card.left() + 28.0, card.top() + 156.0), &truncate(&url, 52), font(11.0, 400), MUTED());
+                    let btn = Rect::from_min_size(pos2(card.left() + 28.0, card.bottom() - 64.0), vec2(160.0, 36.0));
+                    if primary_button(ui, p, btn, ui.scope_id().with("copy-login"), "Copiar link", true, "Copiar o link de login").clicked() {
+                        ui.ctx().copy_text(url);
+                    }
+                }
             }
             Phase::LoggedOut => {
                 let note = self.login_note.clone();
