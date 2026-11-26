@@ -75,7 +75,18 @@ struct LogMessage {
 }
 
 const EVENT_LOG_MESSAGE: c_int = 2;
+const EVENT_END_FILE: c_int = 7;
 const LOG_LEVEL_ERROR: c_int = 20;
+/// `mpv_end_file_reason`.
+const END_FILE_EOF: c_int = 0;
+const END_FILE_ERROR: c_int = 4;
+
+/// Início de `mpv_event_end_file`: só estes dois campos são lidos.
+#[repr(C)]
+struct EndFile {
+    reason: c_int,
+    error: c_int,
+}
 
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
@@ -201,6 +212,12 @@ pub struct Player {
     pub error: Option<String>,
     /// Última mensagem de erro do mpv ainda não mostrada ao usuário (o motivo de um 00:00).
     pending_mpv_error: Option<String>,
+    /// O mpv já terminou o arquivo atual (evento `end-file` com motivo EOF).
+    ended: bool,
+    /// Primeira linha de erro desde o último início, que é a causa de um `end-file` com falha.
+    first_error: Option<String>,
+    /// Código do `end-file` que falhou, virando aviso no fim do dreno de eventos.
+    failed_code: Option<c_int>,
 }
 
 struct Target {
@@ -261,6 +278,9 @@ impl Player {
             quad: None,
             error: None,
             pending_mpv_error: None,
+            ended: false,
+            first_error: None,
+            failed_code: None,
         })
     }
 
@@ -277,7 +297,7 @@ impl Player {
             }
             if id == EVENT_LOG_MESSAGE && !data.is_null() {
                 let msg = unsafe { &*(data as *const LogMessage) };
-                if msg.log_level < LOG_LEVEL_ERROR || msg.text.is_null() {
+                if msg.text.is_null() {
                     continue;
                 }
                 let text = unsafe { std::ffi::CStr::from_ptr(msg.text) }.to_string_lossy().into_owned();
@@ -288,18 +308,34 @@ impl Player {
                     unsafe { std::ffi::CStr::from_ptr(msg._prefix) }.to_string_lossy().into_owned()
                 };
                 eprintln!("mpv[{prefix}] {text}");
-                // O mpv manda "Failed to open <url>\n<motivo>" e o toast é de uma linha: sem pegar a
-                // última linha, o aviso mostra só a URL e o motivo (TLS, 403, codec) se perde.
-                let reason = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .next_back()
-                    .unwrap_or("")
-                    .to_owned();
-                self.pending_mpv_error =
-                    Some(if reason.is_empty() || reason == text.trim() { text } else { reason });
+                // Guarda a primeira linha do erro (ex.: o motivo do TLS) sem virar aviso ainda:
+                // aviso de demuxer em arquivo que toca normal não é falha de nada.
+                if msg.log_level <= LOG_LEVEL_ERROR && self.first_error.is_none() {
+                    self.first_error = Some(text);
+                }
+            } else if id == EVENT_END_FILE && !data.is_null() {
+                // Sem `keep-open` o mpv descarrega o arquivo no fim: `eof-reached` some junto, então
+                // o fim do episódio (e o avanço da fila) tem que sair deste evento.
+                let end = unsafe { &*(data as *const EndFile) };
+                if end.reason == END_FILE_EOF {
+                    self.ended = true;
+                } else if end.reason == END_FILE_ERROR {
+                    self.failed_code = Some(end.error);
+                }
             }
+        }
+        // O `end-file` de falha chega antes das linhas de log; o aviso sai só quando ambos passaram.
+        if let Some(code) = self.failed_code.take() {
+            let text = self
+                .first_error
+                .take()
+                .unwrap_or_else(|| format!("o player parou com erro {code}"));
+            let text = match text.strip_prefix("error: ") {
+                Some(rest) => rest.to_owned(),
+                None => text,
+            };
+            eprintln!("aviso: {text}");
+            self.pending_mpv_error = Some(text);
         }
     }
 
@@ -478,7 +514,8 @@ impl Player {
 
     /// Verdadeiro quando o mpv chegou ao fim do arquivo atual.
     pub fn eof(&self) -> bool {
-        self.get_flag("eof-reached").unwrap_or(false)
+        // `ended` sobrevive ao descarregamento do arquivo; a propriedade é só reforço.
+        self.ended || self.get_flag("eof-reached").unwrap_or(false)
     }
 
     pub fn set_pause(&self, paused: bool) {
