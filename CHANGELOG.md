@@ -88,8 +88,8 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 - `CHANGELOG.md`: histórico de versões que antes só existia nas notas do GitHub.
 - `THIRD-PARTY.md`: corrige o build do libmpv em uso (2026-11-22, x64 e ARM64, com SHA-256 de cada
   arquivo) e documenta o libmpv/dependências embutidos nos pacotes de macOS e Linux.
-- Capturas do README regeradas com a UI da 0.5.6 (acervo, lista, catálogo, playlist,
-  configurações, sobre e player).
+- Capturas do README seguem as da 0.5.5: a aparência não mudou nesta versão (só o cartão de login,
+  que ganhou o botão "Copiar link", e ele não aparece nas capturas).
 
 ### Interno
 
