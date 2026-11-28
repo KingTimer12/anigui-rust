@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -84,17 +83,18 @@ jobs:
           $wix = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
           & "$wix\candle.exe" "-dVERSION=$env:VERSION" "-dPLATFORM=${{ matrix.wix_platform }}" "-dUPGRADE=${{ matrix.wix_upgrade }}" "-dCOMPONENT=${{ matrix.wix_component }}" -out anigui.wixobj packaging\windows\anigui.wxs
           & "$wix\light.exe" -out "AniGUI-rust-windows-${{ matrix.arch }}.msi" anigui.wixobj
-      - uses: actions/upload-artifact@v4
+      # Sem upload-artifact: publicar direto como rascunho evita o storage de artifacts (que no
+      # repositório privado é cobrado) e o job release só promove o rascunho para publicado.
+      - uses: softprops/action-gh-release@v2
         with:
-          name: windows-${{ matrix.arch }}
-          path: |
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
+          fail_on_unmatched_files: true
+          files: |
             AniGUI-rust-windows-${{ matrix.arch }}.zip
             AniGUI-rust-windows-${{ matrix.arch }}-setup.exe
             AniGUI-rust-windows-${{ matrix.arch }}.msi
-          if-no-files-found: error
-          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
-          # arquivos no mesmo build, então um dia de retenção basta.
-          retention-days: 1
 
   linux:
     runs-on: ubuntu-22.04
@@ -111,7 +111,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxi-dev libxcursor-dev \
-            libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config xvfb libfuse2
+            libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config xvfb libfuse2 rpm
       - name: Build
         run: cargo build --release --manifest-path desktopApp/Cargo.toml
       - name: libmpv do distro
@@ -179,44 +179,12 @@ jobs:
             " playlists e player embutido via libmpv." \
             > stage/DEBIAN/control
           dpkg-deb --build --root-owner-group stage AniGUI-rust-linux-x64.deb
-      - name: Smoke (xvfb, informativo)
-        run: |
-          xvfb-run -a -s "-screen 0 1280x900x24" ./desktopApp/target/release/anigui-desktop --smoke \
-            || echo "aviso: smoke sem GL no runner; build segue"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux
-          path: |
-            AniGUI-rust-linux-x64.tar.gz
-            AniGUI-rust-linux-x64.deb
-            AniGUI-rust-linux-x64.AppImage
-            desktopApp/target/release/anigui-desktop
-          if-no-files-found: error
-          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
-          # arquivos no mesmo build, então um dia de retenção basta.
-          retention-days: 1
-
-  rpm:
-    runs-on: ubuntu-22.04
-    needs: [linux]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux
-          path: linux
-      - name: Version
-        run: V=${GITHUB_REF_NAME#v}; echo "VERSION=${V%%-*}" >> $GITHUB_ENV
-      - name: Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm
       - name: .rpm
         run: |
-          STAGE="$PWD/stage"
+          STAGE="$PWD/stage-rpm"
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/anigui"
           mkdir -p "$STAGE/usr/share/applications" "$STAGE/usr/share/icons/hicolor/256x256/apps"
-          cp linux/desktopApp/target/release/anigui-desktop "$STAGE/usr/lib/anigui/"
+          cp desktopApp/target/release/anigui-desktop "$STAGE/usr/lib/anigui/"
           cp packaging/linux/anigui "$STAGE/usr/bin/anigui"
           chmod +x "$STAGE/usr/bin/anigui" "$STAGE/usr/lib/anigui/anigui-desktop"
           cp packaging/linux/anigui.desktop "$STAGE/usr/share/applications/"
@@ -226,14 +194,21 @@ jobs:
             -bb packaging/linux/anigui.spec
           find rpmbuild/RPMS -name "*.rpm" -exec cp {} AniGUI-rust-linux-x64.rpm \;
           ls -l AniGUI-rust-linux-x64.rpm
-      - uses: actions/upload-artifact@v4
+      - name: Smoke (xvfb, informativo)
+        run: |
+          xvfb-run -a -s "-screen 0 1280x900x24" ./desktopApp/target/release/anigui-desktop --smoke \
+            || echo "aviso: smoke sem GL no runner; build segue"
+      - uses: softprops/action-gh-release@v2
         with:
-          name: rpm
-          path: AniGUI-rust-linux-x64.rpm
-          if-no-files-found: error
-          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
-          # arquivos no mesmo build, então um dia de retenção basta.
-          retention-days: 1
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
+          fail_on_unmatched_files: true
+          files: |
+            AniGUI-rust-linux-x64.AppImage
+            AniGUI-rust-linux-x64.deb
+            AniGUI-rust-linux-x64.rpm
+            AniGUI-rust-linux-x64.tar.gz
 
   macos:
     strategy:
@@ -275,29 +250,25 @@ jobs:
             sleep 10
           done
           test -f "AniGUI-rust-macos-${{ matrix.arch }}.dmg"
-      - uses: actions/upload-artifact@v4
+      - uses: softprops/action-gh-release@v2
         with:
-          name: macos-${{ matrix.arch }}
-          path: |
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          prerelease: ${{ contains(github.ref_name, 'rc') }}
+          fail_on_unmatched_files: true
+          files: |
             AniGUI-rust-macos-${{ matrix.arch }}.app.tar.gz
             AniGUI-rust-macos-${{ matrix.arch }}.dmg
-          if-no-files-found: error
-          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
-          # arquivos no mesmo build, então um dia de retenção basta.
-          retention-days: 1
 
   release:
     runs-on: ubuntu-latest
-    needs: [windows, linux, rpm, macos]
+    needs: [windows, linux, macos]
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
+      # Os pacotes já foram anexados ao rascunho por cada job; aqui só publica.
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
-          fail_on_unmatched_files: true
+          tag_name: ${{ github.ref_name }}
+          draft: false
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           generate_release_notes: true
           body: |
@@ -312,14 +283,3 @@ jobs:
             **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.
 
             **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
-
-      # Em repositório privado artifact consome o storage cobrado; a release já tem os arquivos,
-      # então apaga os desta run na hora, sem esperar a retenção.
-      - name: Limpar artifacts da run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
-            --jq '.artifacts[].id' | while read -r id; do
-            gh api -X DELETE "/repos/${{ github.repository }}/actions/artifacts/$id" >/dev/null
-          done
