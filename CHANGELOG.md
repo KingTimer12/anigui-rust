@@ -4,14 +4,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
-## [Não lançado]
-
-### Interno
-
-- **Storage do GitHub Actions de volta ao zero.** O repositório é privado e artifact conta como
-  storage cobrado (o plano Free dá 500 MB): cada build de release deixava ~400 MB por 90 dias, e dez
-  builds acumulados passaram de 3,6 GB. Os artifacts agora ficam **1 dia** (`retention-days`) e o job
-  `release` apaga os da própria run depois de publicar.
+## [0.5.7] — 2026-11-28
 
 ### Corrigido
 
@@ -22,6 +15,13 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
   o histórico guarda a tela (`Spot::{Folder, Playlist, Catalog, Search}`): voltar de uma playlist sai
   dela e avançar volta para dentro, o catálogo entra como tela inicial, e a busca volta com a mesma
   consulta. Tela que deixou de existir (playlist excluída) é pulada.
+
+### Interno
+
+- **Storage do GitHub Actions de volta ao zero.** O repositório é privado e artifact conta como
+  storage cobrado (o plano Free dá 500 MB): cada build de release deixava ~400 MB por 90 dias, e dez
+  builds acumulados passaram de 3,6 GB. Os artifacts agora ficam **1 dia** (`retention-days`) e o job
+  `release` apaga os da própria run depois de publicar.
 
 ## [0.5.6] — 2026-11-26
 
