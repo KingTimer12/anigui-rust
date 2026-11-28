@@ -265,12 +265,13 @@ jobs:
     needs: [windows, linux, macos]
     steps:
       # Os pacotes já foram anexados ao rascunho por cada job; aqui só publica.
+      # Sem `generate_release_notes`: com ele o GitHub ignora o `body` ao atualizar a release e as
+      # notas sairiam vazias (foi o que aconteceu na 0.5.7).
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: false
           prerelease: ${{ contains(github.ref_name, 'rc') }}
-          generate_release_notes: true
           body: |
             **Novidades na 0.5.7**
 
