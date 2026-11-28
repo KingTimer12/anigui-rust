@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -91,6 +92,9 @@ jobs:
             AniGUI-rust-windows-${{ matrix.arch }}-setup.exe
             AniGUI-rust-windows-${{ matrix.arch }}.msi
           if-no-files-found: error
+          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
+          # arquivos no mesmo build, então um dia de retenção basta.
+          retention-days: 1
 
   linux:
     runs-on: ubuntu-22.04
@@ -188,6 +192,9 @@ jobs:
             AniGUI-rust-linux-x64.AppImage
             desktopApp/target/release/anigui-desktop
           if-no-files-found: error
+          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
+          # arquivos no mesmo build, então um dia de retenção basta.
+          retention-days: 1
 
   rpm:
     runs-on: ubuntu-22.04
@@ -224,6 +231,9 @@ jobs:
           name: rpm
           path: AniGUI-rust-linux-x64.rpm
           if-no-files-found: error
+          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
+          # arquivos no mesmo build, então um dia de retenção basta.
+          retention-days: 1
 
   macos:
     strategy:
@@ -272,6 +282,9 @@ jobs:
             AniGUI-rust-macos-${{ matrix.arch }}.app.tar.gz
             AniGUI-rust-macos-${{ matrix.arch }}.dmg
           if-no-files-found: error
+          # O repo é privado e artifact conta como storage cobrado: o release job consome estes
+          # arquivos no mesmo build, então um dia de retenção basta.
+          retention-days: 1
 
   release:
     runs-on: ubuntu-latest
@@ -301,3 +314,14 @@ jobs:
             **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.
 
             **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
+
+      # Em repositório privado artifact consome o storage cobrado; a release já tem os arquivos,
+      # então apaga os desta run na hora, sem esperar a retenção.
+      - name: Limpar artifacts da run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[].id' | while read -r id; do
+            gh api -X DELETE "/repos/${{ github.repository }}/actions/artifacts/$id" >/dev/null
+          done

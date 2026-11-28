@@ -6,6 +6,13 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 
 ## [Não lançado]
 
+### Interno
+
+- **Storage do GitHub Actions de volta ao zero.** O repositório é privado e artifact conta como
+  storage cobrado (o plano Free dá 500 MB): cada build de release deixava ~400 MB por 90 dias, e dez
+  builds acumulados passaram de 3,6 GB. Os artifacts agora ficam **1 dia** (`retention-days`) e o job
+  `release` apaga os da própria run depois de publicar.
+
 ### Corrigido
 
 - **Voltar e Avançar funcionam com playlist, catálogo e busca.** O histórico guardava só o caminho da
