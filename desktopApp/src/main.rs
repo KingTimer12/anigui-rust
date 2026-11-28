@@ -111,6 +111,64 @@ struct QueueItem {
 type Jobs = Arc<Mutex<Vec<Job>>>;
 type Gate = Arc<(Mutex<usize>, Condvar)>;
 
+/// Uma tela que o histórico sabe restaurar. A playlist, o catálogo e a busca não são pastas, então
+/// precisam entrar no histórico com a própria identidade: guardar só o caminho fazia o voltar/
+/// avançar cair na pasta errada (ou trocar de tela por trás do usuário).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Spot {
+    Folder(String),
+    Playlist(u64),
+    Catalog,
+    /// Guarda a consulta daquela busca, para restaurar a mesma página.
+    Search(String),
+}
+
+/// Pilha de telas visitadas, no formato de navegador: voltar/avançar andam no índice e uma
+/// navegação nova descarta o que estava à frente.
+struct History {
+    spots: Vec<Spot>,
+    idx: usize,
+}
+
+impl History {
+    fn new(spot: Spot) -> Self {
+        Self { spots: vec![spot], idx: 0 }
+    }
+
+    fn push(&mut self, spot: Spot) {
+        if self.spots.get(self.idx) == Some(&spot) {
+            return;
+        }
+        self.spots.truncate(self.idx + 1);
+        self.spots.push(spot);
+        self.idx = self.spots.len() - 1;
+    }
+
+    fn back(&mut self) -> Option<Spot> {
+        if self.idx == 0 {
+            return None;
+        }
+        self.idx -= 1;
+        self.spots.get(self.idx).cloned()
+    }
+
+    fn forward(&mut self) -> Option<Spot> {
+        if self.idx + 1 >= self.spots.len() {
+            return None;
+        }
+        self.idx += 1;
+        self.spots.get(self.idx).cloned()
+    }
+
+    fn can_back(&self) -> bool {
+        self.idx > 0
+    }
+
+    fn can_forward(&self) -> bool {
+        self.idx + 1 < self.spots.len()
+    }
+}
+
 struct App {
     frames_left: Option<u32>,
     screenshot_sent: bool,
@@ -120,8 +178,7 @@ struct App {
     session: Option<Value>,
     listing: Option<DirectoryListing>,
     path: String,
-    history: Vec<String>,
-    history_idx: usize,
+    history: History,
     query: String,
     last_query: String,
     search_at: f64,
@@ -226,8 +283,7 @@ impl App {
             session: None,
             listing: None,
             path: String::new(),
-            history: vec![String::new()],
-            history_idx: 0,
+            history: History::new(Spot::Folder(String::new())),
             query: String::new(),
             last_query: String::new(),
             search_at: 0.0,
@@ -358,6 +414,14 @@ impl App {
             Ok("about") => app.modal = Some(Modal::About),
             _ => {}
         }
+        // O histórico começa na tela que está na frente: com o catálogo como tela inicial, o
+        // primeiro "Voltar" de uma pasta tem que cair no catálogo, não no Acervo.
+        app.history = History::new(match app.active_playlist {
+            Some(id) => Spot::Playlist(id),
+            None if app.search_page => Spot::Search(app.query.trim().to_owned()),
+            None if app.catalog_mode => Spot::Catalog,
+            None => Spot::Folder(String::new()),
+        });
         app
     }
 
@@ -597,7 +661,9 @@ impl App {
         }
         self.search_page = true;
         self.active_playlist = None;
+        self.catalog_mode = false;
         self.scroll = 0.0;
+        self.history.push(Spot::Search(self.query.trim().to_owned()));
         // Se o popover já buscou esta consulta, não repete a chamada.
         if self.search.is_none() && self.search_hits.is_empty() && !self.search_loading {
             self.run_search(ctx);
@@ -710,7 +776,11 @@ impl App {
         self.scroll = 0.0;
         let _ = settings::save(&self.settings);
         if self.catalog_mode {
+            self.history.push(Spot::Catalog);
             self.load_catalog(ctx);
+        } else {
+            // Volta para a pasta que estava aberta; a listagem dela continua na tela.
+            self.history.push(Spot::Folder(self.path.clone()));
         }
     }
 
@@ -1067,16 +1137,10 @@ impl App {
         }
     }
 
-    fn open_playlist(&mut self, id: u64) {
-        if self.playlists.get(id).is_none() {
-            return;
-        }
-        self.active_playlist = Some(id);
-        self.pl_target = Some(id);
-        self.catalog_mode = false;
-        self.search_page = false;
-        self.pl_picker = false;
-        self.scroll = 0.0;
+    fn open_playlist(&mut self, ctx: &egui::Context, id: u64) {
+        let spot = Spot::Playlist(id);
+        self.history.push(spot.clone());
+        self.show_spot(ctx, spot);
     }
 
     /// Destino dos botões de adicionar: playlist escolhida, a única existente ou o menu.
@@ -1228,8 +1292,7 @@ impl App {
         self.listing = None;
         self.avatar = None;
         self.path.clear();
-        self.history = vec![String::new()];
-        self.history_idx = 0;
+        self.history = History::new(Spot::Folder(String::new()));
         self.selected.clear();
         self.search = None;
         self.search_hits.clear();
@@ -1242,22 +1305,71 @@ impl App {
     }
 
     fn go(&mut self, ctx: &egui::Context, path: String) {
-        self.active_playlist = None;
-        self.go_internal(ctx, path, true);
+        let spot = Spot::Folder(path);
+        self.history.push(spot.clone());
+        self.show_spot(ctx, spot);
     }
 
-    fn go_internal(&mut self, ctx: &egui::Context, path: String, push_history: bool) {
+    /// Mostra a tela de uma entrada do histórico. Devolve `false` quando a tela não existe mais
+    /// (playlist excluída, busca sem consulta), para o voltar/avançar pular para a seguinte.
+    fn show_spot(&mut self, ctx: &egui::Context, spot: Spot) -> bool {
+        match spot {
+            Spot::Folder(path) => {
+                self.active_playlist = None;
+                self.search_page = false;
+                self.catalog_mode = false;
+                // A listagem da pasta ainda está na tela: voltar da playlist/catálogo não recarrega.
+                if path == self.path && self.listing.is_some() && matches!(self.phase, Phase::Ready) {
+                    return true;
+                }
+                self.go_internal(ctx, path);
+                true
+            }
+            Spot::Playlist(id) => {
+                if self.playlists.get(id).is_none() {
+                    return false;
+                }
+                self.active_playlist = Some(id);
+                self.pl_target = Some(id);
+                self.pl_picker = false;
+                self.catalog_mode = false;
+                self.search_page = false;
+                self.scroll = 0.0;
+                true
+            }
+            Spot::Catalog => {
+                self.catalog_mode = true;
+                self.search_page = false;
+                self.active_playlist = None;
+                self.scroll = 0.0;
+                self.load_catalog(ctx);
+                true
+            }
+            Spot::Search(query) => {
+                if query.is_empty() {
+                    return false;
+                }
+                self.query = query;
+                self.last_query.clear();
+                self.search = None;
+                self.search_hits.clear();
+                self.search_page = true;
+                self.active_playlist = None;
+                self.catalog_mode = false;
+                self.scroll = 0.0;
+                self.run_search(ctx);
+                true
+            }
+        }
+    }
+
+    fn go_internal(&mut self, ctx: &egui::Context, path: String) {
         if self.demo {
             return;
         }
         let Some(session) = self.session.clone() else {
             return;
         };
-        if push_history && self.history.get(self.history_idx) != Some(&path) {
-            self.history.truncate(self.history_idx + 1);
-            self.history.push(path.clone());
-            self.history_idx = self.history.len() - 1;
-        }
         self.phase = Phase::Loading;
         self.scroll = 0.0;
         self.search_page = false;
@@ -1281,23 +1393,18 @@ impl App {
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
-        // A playlist não entra no histórico: voltar enquanto ela está aberta é sair dela.
-        if self.active_playlist.take().is_some() {
-            ctx.request_repaint();
-            return;
-        }
-        if self.history_idx > 0 {
-            self.history_idx -= 1;
-            let target = self.history[self.history_idx].clone();
-            self.go_internal(ctx, target, false);
+        while let Some(spot) = self.history.back() {
+            if self.show_spot(ctx, spot) {
+                return;
+            }
         }
     }
 
     fn go_forward(&mut self, ctx: &egui::Context) {
-        if self.history_idx + 1 < self.history.len() {
-            self.history_idx += 1;
-            let target = self.history[self.history_idx].clone();
-            self.go_internal(ctx, target, false);
+        while let Some(spot) = self.history.forward() {
+            if self.show_spot(ctx, spot) {
+                return;
+            }
         }
     }
 
@@ -1317,7 +1424,7 @@ impl App {
             return;
         }
         let current = self.path.clone();
-        self.go_internal(ctx, current, false);
+        self.go_internal(ctx, current);
     }
 
     fn toggle_favorite(&mut self, path: &str) {
@@ -1728,9 +1835,9 @@ impl App {
         x += 12.0;
 
         // Controles de navegação (Voltar, Avançar, Subir, Atualizar).
-        // Dentro de uma playlist o voltar sai dela (o histórico só guarda pastas).
-        let can_back = self.history_idx > 0 || self.active_playlist.is_some();
-        let can_fwd = self.history_idx + 1 < self.history.len();
+        // O histórico guarda a tela inteira (pasta, playlist, catálogo, busca).
+        let can_back = self.history.can_back();
+        let can_fwd = self.history.can_forward();
         let can_up = !self.path.is_empty();
 
         let back_r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
@@ -2218,7 +2325,7 @@ impl App {
         if plus_resp.clicked() {
             let id = self.playlists.create("");
             let _ = playlist::save(&self.playlists);
-            self.open_playlist(id);
+            self.open_playlist(ui.ctx(), id);
         }
 
         if self.playlists.playlists.is_empty() {
@@ -2289,7 +2396,7 @@ impl App {
                 self.pl_delete = Some(id);
             }
             if let Some(id) = open {
-                self.open_playlist(id);
+                self.open_playlist(ui.ctx(), id);
             }
         }
 
@@ -6178,5 +6285,43 @@ mod tests {
         assert_eq!(matched[0].name, "Re-Zero kara Hajimeru");
         assert_eq!(others.len(), 2);
         assert_eq!(others[0].name, "Radiant", "ordem do servidor é mantida");
+    }
+
+    #[test]
+    fn historico_volta_e_avanca_entre_pastas_playlist_e_catalogo() {
+        let root = Spot::Folder(String::new());
+        let mut h = History::new(root.clone());
+        assert!(!h.can_back(), "tela inicial não tem para onde voltar");
+        assert!(!h.can_forward());
+
+        h.push(root.clone());
+        assert!(!h.can_back(), "entrar de novo na mesma tela não cria passo");
+
+        h.push(Spot::Playlist(7));
+        h.push(Spot::Catalog);
+        assert!(h.can_back());
+        assert_eq!(h.back(), Some(Spot::Playlist(7)));
+        assert_eq!(h.back(), Some(root.clone()));
+        assert_eq!(h.back(), None, "não passa do começo");
+
+        assert!(h.can_forward());
+        assert_eq!(h.forward(), Some(Spot::Playlist(7)));
+        assert_eq!(h.forward(), Some(Spot::Catalog));
+        assert_eq!(h.forward(), None, "não passa do fim");
+    }
+
+    #[test]
+    fn historico_corta_o_futuro_ao_abrir_outra_tela() {
+        let mut h = History::new(Spot::Folder("Animes".to_owned()));
+        h.push(Spot::Playlist(1));
+        h.push(Spot::Search("naruto".to_owned()));
+        h.back();
+        h.back();
+        assert!(h.can_forward());
+
+        h.push(Spot::Catalog);
+        assert!(!h.can_forward(), "navegar descarta o que estava à frente");
+        assert_eq!(h.back(), Some(Spot::Folder("Animes".to_owned())));
+        assert_eq!(h.forward(), Some(Spot::Catalog));
     }
 }

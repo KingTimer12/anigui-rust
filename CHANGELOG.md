@@ -4,6 +4,18 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [Não lançado]
+
+### Corrigido
+
+- **Voltar e Avançar funcionam com playlist, catálogo e busca.** O histórico guardava só o caminho da
+  pasta, então dentro de uma playlist o **Avançar** consumia um passo do histórico e recarregava uma
+  pasta por trás da tela (parecia que nada acontecia, e depois o **Voltar** caía em outro lugar). Com
+  o catálogo como tela inicial, o **Voltar** de uma pasta ia para o Acervo em vez do catálogo. Agora
+  o histórico guarda a tela (`Spot::{Folder, Playlist, Catalog, Search}`): voltar de uma playlist sai
+  dela e avançar volta para dentro, o catálogo entra como tela inicial, e a busca volta com a mesma
+  consulta. Tela que deixou de existir (playlist excluída) é pulada.
+
 ## [0.5.6] — 2026-11-26
 
 ### Adicionado
