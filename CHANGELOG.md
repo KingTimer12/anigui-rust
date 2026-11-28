@@ -20,9 +20,10 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 
 - **Storage do GitHub Actions de volta ao zero.** O repositório é privado e artifact entra no
   **storage compartilhado** cobrado (o plano Free dá 500 MB): cada build de release deixava ~400 MB
-  por 90 dias, e dez builds acumulados passaram de 3,6 GB — era isso que tinha zerado a cota. (Cache
-  tem cota própria de 10 GB por repositório, então não era o vilão.) Os artifacts agora ficam **1
-  dia** (`retention-days`) e o job `release` apaga os da própria run depois de publicar.
+  por 90 dias, e dez builds acumulados passaram de 3,6 GB — era isso que tinha zerado a cota. O
+  pipeline deixou de usar `upload-artifact`: cada job anexa os próprios pacotes a um **rascunho** da
+  release e o job `release` só publica, então o build não consome storage de artifacts. (Cache tem
+  cota própria de 10 GB por repositório, então não era o vilão.)
 
 ## [0.5.6] — 2026-11-26
 
