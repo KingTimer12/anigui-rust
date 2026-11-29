@@ -4,6 +4,24 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [Não lançado]
+
+### Alterado
+
+- **Player com o desenho do player da Crunchyroll.** A barra deixou de ser um painel embaixo do vídeo
+  e virou overlay por cima dele, com degradê preto em 116 px: transporte em ícones (`play/pause`,
+  próximo, volume, −10 s, +10 s) à esquerda, `fechar`, engrenagem e tela cheia à direita, tempos em
+  14 px peso 700 nas pontas e trilho laranja de 4 px (`#FF640A` tocado, cinza claro em cache, cinza
+  escuro no resto) com balão de tempo no hover. As medidas são as do player de referência (1889×816)
+  e estão num teste.
+- **Menu da engrenagem** no formato do player de referência: cartão escuro de 320 px colado acima da
+  barra, linhas de 50 px com valor à direita; Áudio, Legendas/CC e Velocidade abrem a lista de opções
+  no mesmo cartão. **Episódio anterior** virou uma linha do menu (o player de referência não tem esse
+  botão e o recurso não podia sumir). Volume passou a ser um controle vertical no hover do ícone.
+- **Tela cheia esconde barra e cursor** depois de 3 s com o mouse parado e traz de volta no primeiro
+  movimento — como nos streamings. A janela mantém a barra sempre visível e o card do player no
+  mesmo tamanho de antes.
+
 ## [0.5.7] — 2026-11-28
 
 ### Corrigido

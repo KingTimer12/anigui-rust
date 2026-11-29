@@ -491,6 +491,11 @@ impl Player {
         self.get_double("duration").unwrap_or(0.0)
     }
 
+    /// Segundos já em cache à frente da posição atual (o trecho claro da barra de progresso).
+    pub fn cache_ahead(&self) -> f64 {
+        self.get_double("demuxer-cache-time").unwrap_or(0.0).max(0.0)
+    }
+
     pub fn volume(&self) -> f64 {
         self.get_double("volume").unwrap_or(100.0)
     }
@@ -503,6 +508,7 @@ impl Player {
     pub fn muted(&self) -> bool {
         self.get_flag("mute").unwrap_or(false)
     }
+
 
     pub fn toggle_mute(&self) {
         self.command(&["set", "mute", if self.muted() { "no" } else { "yes" }]);

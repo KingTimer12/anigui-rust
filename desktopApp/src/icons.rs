@@ -31,6 +31,11 @@ pub enum Icon {
     Play,
     Maximize,
     Minimize,
+    Volume,
+    VolumeX,
+    Next,
+    Back10,
+    Fwd10,
 }
 
 pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
@@ -186,6 +191,40 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32, stroke: f32) {
             stroke_path(p, "M21 8h-3a2 2 0 0 1-2-2V3", s, rect, st);
             stroke_path(p, "M3 16h3a2 2 0 0 1 2 2v3", s, rect, st);
             stroke_path(p, "M16 21v-3a2 2 0 0 1 2-2h3", s, rect, st);
+        }
+        Icon::Volume => {
+            stroke_path(
+                p,
+                "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z",
+                s,
+                rect,
+                st,
+            );
+            stroke_path(p, "M16 9a5 5 0 0 1 0 6", s, rect, st);
+            stroke_path(p, "M19.364 18.364a9 9 0 0 0 0-12.728", s, rect, st);
+        }
+        Icon::VolumeX => {
+            stroke_path(
+                p,
+                "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z",
+                s,
+                rect,
+                st,
+            );
+            line(&[map(22.0, 9.0), map(16.0, 15.0)]);
+            line(&[map(16.0, 9.0), map(22.0, 15.0)]);
+        }
+        Icon::Next => {
+            stroke_path(p, "M6 4l10 8-10 8z", s, rect, st);
+            line(&[map(20.0, 4.0), map(20.0, 20.0)]);
+        }
+        Icon::Back10 => {
+            stroke_path(p, "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", s, rect, st);
+            stroke_path(p, "M3 3v5h5", s, rect, st);
+        }
+        Icon::Fwd10 => {
+            stroke_path(p, "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8", s, rect, st);
+            stroke_path(p, "M21 3v5h-5", s, rect, st);
         }
     }
 }
