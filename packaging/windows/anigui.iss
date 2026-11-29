@@ -1,5 +1,5 @@
 ; Instalador do AniGUI (Inno Setup 6.3+, que suporta arm64). Compilar com:
-;   iscc /DAppVersion=0.5.5 /DSuffix=x64 /DArch=x64 /DSourceDir=. anigui.iss
+;   iscc /DAppVersion=0.6.0 /DSuffix=x64 /DArch=x64 /DSourceDir=. anigui.iss
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
