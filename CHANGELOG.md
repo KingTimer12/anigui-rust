@@ -6,12 +6,35 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 
 ## [Não lançado]
 
+### Adicionado
+
+- **Pular abertura e encerramento.** O player lê os capítulos do arquivo (`chapter-list` do mpv) e,
+  quando um deles é a abertura ou o encerramento — aceitando os nomes que as fontes usam (`OP 1`,
+  `Opening`, `Abertura`, `ED`, `Ending`, `Encerramento`, `Créditos`, kanas etc., de 15 s a 7 min) —,
+  mostra a pílula **Pular abertura** / **Pular encerramento** acima da barra, à direita. Ela aparece
+  só enquanto o vídeo está dentro do capítulo e some junto com a interface (volta se o mouse voltar,
+  enquanto o capítulo durar). Pular o encerramento leva ao fim do arquivo, então a fila já avança.
+  Depende de o arquivo ter capítulos.
+
+### Corrigido
+
+- **+10 s / −10 s imprecisos.** O mpv pulava para o keyframe mais próximo, então o salto variava de
+  8 a 12 s conforme o GOP do arquivo. Agora usa busca exata: pausado em 1,250 s, o salto de 10 s
+  para em 11,250 s. Arrastar a linha do tempo continua respondendo na hora (keyframe) e a posição
+  exata é aplicada ao soltar; clicar busca direto no ponto exato.
+
 ### Alterado
 
+- **Cores do player na paleta do app** (`DESIGN.md`): o trilho, o volume e o destaque dos menus usam
+  o vermelho `#C41E3A` do resto da interface, não mais o laranja do player de referência; trilho de
+  fundo `#27272A`, cache `#71717A` e menu `#121215` com borda.
+- **Legendas sobem enquanto a barra está visível** e voltam ao normal quando ela some, para não
+  ficarem atrás dos controles. Calibrado na tela (`sub-pos` em % da altura, 7 px de folga em janela
+  e 11 px em tela cheia).
 - **Player com o desenho do player da Crunchyroll.** A barra deixou de ser um painel embaixo do vídeo
   e virou overlay por cima dele, com degradê preto em 116 px: transporte em ícones (`play/pause`,
   próximo, volume, −10 s, +10 s) à esquerda, `fechar`, engrenagem e tela cheia à direita, tempos em
-  14 px peso 700 nas pontas e trilho laranja de 4 px (`#FF640A` tocado, cinza claro em cache, cinza
+  14 px peso 700 nas pontas e trilho de 4 px (acento da paleta no tocado, cinza claro em cache, cinza
   escuro no resto) com balão de tempo no hover. As medidas são as do player de referência (1889×816)
   e estão num teste.
 - **Menu da engrenagem** no formato do player de referência: cartão escuro de 320 px colado acima da

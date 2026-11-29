@@ -256,6 +256,12 @@ struct App {
     player_volume_drag: bool,
     /// Último instante com o mouse no volume: o controle fica aberto um instante ao sair.
     player_volume_at: f64,
+    /// Posição vertical aplicada às legendas (100 = base do vídeo, padrão do mpv).
+    player_sub_pos: f64,
+    /// Capítulos do arquivo atual (abertura/encerramento), lidos quando a duração aparece.
+    player_chapters: Vec<player::Chapter>,
+    /// (título, duração) do arquivo a que `player_chapters` pertence.
+    player_chapters_for: (String, f64),
     track_menu: Option<String>,
     pending_play: Option<String>,
     pending_read: Option<String>,
@@ -360,6 +366,9 @@ impl App {
             player_controls_at: 0.0,
             player_volume_drag: false,
             player_volume_at: 0.0,
+            player_sub_pos: 100.0,
+            player_chapters: Vec::new(),
+            player_chapters_for: (String::new(), 0.0),
             track_menu: None,
             pending_play: None,
             pending_read: None,
@@ -384,6 +393,7 @@ impl App {
             app.load_catalog(&cc.egui_ctx);
         }
         let args: Vec<String> = std::env::args().collect();
+
         if let Some(path) = arg_value(&args, "--play") {
             let title = path.rsplit(['/', '\\']).next().unwrap_or("Player").to_owned();
             if !app.external_play(Some(&path), None, &title) {
@@ -3903,7 +3913,7 @@ impl App {
 
     /// Player embutido no desenho do player da Crunchyroll: o vídeo ocupa o card e a barra de
     /// controles fica **por cima** dele, com gradiente preto embaixo, transporte em ícones e a
-    /// linha do tempo laranja (medidas tiradas do player de referência a 1889x816).
+    /// linha do tempo na cor do app (medidas tiradas do player de referência a 1889x816).
     fn player_overlay(&mut self, ui: &mut egui::Ui, p: &egui::Painter, full: Rect) {
         let Some(player) = self.player.clone() else { return };
         if self.player_hidden || self.show_connect_modal() {
@@ -4014,6 +4024,29 @@ impl App {
             ),
             Err(_) => (0.0, 0.0, false, Some("player travado".to_owned()), 100.0, false, 0.0),
         };
+
+        // Legendas: o mpv desenha na base do vídeo, que a barra cobre. Sobem enquanto a barra está
+        // visível e voltam ao padrão quando ela some.
+        let wanted_pos = if controls_visible { sub_pos_for(video.height()) } else { 100.0 };
+        if (wanted_pos - self.player_sub_pos).abs() > 0.01 {
+            self.player_sub_pos = wanted_pos;
+            if let Ok(pl) = player.lock() {
+                pl.set_sub_pos(wanted_pos);
+            }
+        }
+
+
+        // Capítulos (abertura/encerramento) só existem depois que o arquivo carregou: lê uma vez
+        // por (título, duração) para não consultar a propriedade a cada frame.
+        if dur > 0.0
+            && (self.player_chapters_for.0 != self.player_title
+                || (self.player_chapters_for.1 - dur).abs() > 1.0)
+        {
+            if let Ok(pl) = player.lock() {
+                self.player_chapters = pl.chapters();
+            }
+            self.player_chapters_for = (self.player_title.clone(), dur);
+        }
 
         if controls_visible {
             let top = Rect::from_min_size(
@@ -4176,6 +4209,53 @@ impl App {
                 return;
             }
 
+            // Pular abertura/encerramento: o capítulo do arquivo diz onde começa e termina.
+            if let Some((kind, target)) = skip_chapter_at(&self.player_chapters, dur, pos) {
+                let label = match kind {
+                    SkipKind::Opening => "Pular abertura",
+                    SkipKind::Ending => "Pular encerramento",
+                };
+                let tw = text_width_p(p, label, font(13.0, 700));
+                let pill = Rect::from_min_size(
+                    pos2(
+                        (bars.row.right() - tw - 26.0).max(bars.row.left()),
+                        bars.bar.top() - 40.0,
+                    ),
+                    vec2(tw + 26.0, 28.0),
+                );
+                let resp = ui
+                    .interact(pill, ui.scope_id().with("player-skip-chapter"), Sense::click())
+                    .on_hover_text("Pular o capítulo");
+                p.rect_filled(
+                    pill,
+                    CornerRadius::same(6),
+                    if resp.hovered() {
+                        SURFACE_ELEVATED()
+                    } else {
+                        player_panel()
+                    },
+                );
+                p.rect_stroke(
+                    pill,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, player_panel_border()),
+                    StrokeKind::Inside,
+                );
+                text(
+                    p,
+                    pos2(pill.left() + 13.0, pill.center().y - 8.0),
+                    label,
+                    font(13.0, 700),
+                    if resp.hovered() { player_accent() } else { WHITE() },
+                );
+                if resp.clicked() {
+                    if let Ok(pl) = player.lock() {
+                        pl.seek_exact(target);
+                    }
+                    self.player_controls_at = now;
+                }
+            }
+
             if let Some(kind) = self.track_menu.clone() {
                 self.player_menu_ui(ui, p, &player, &kind, gear_r, video);
             }
@@ -4215,7 +4295,7 @@ impl App {
         let h = if hovered { 6.0 } else { 4.0 };
         let radius = CornerRadius::same((h / 2.0) as u8);
         let rail = Rect::from_center_size(track.center(), vec2(track.width(), h));
-        p.rect_filled(rail, radius, PLAYER_TRACK);
+        p.rect_filled(rail, radius, player_track());
         if cache > frac {
             p.rect_filled(
                 Rect::from_min_max(
@@ -4223,17 +4303,17 @@ impl App {
                     pos2(track.left() + track.width() * cache, rail.bottom()),
                 ),
                 radius,
-                PLAYER_BUFFER,
+                player_buffer(),
             );
         }
         let played = track.left() + track.width() * frac;
-        p.rect_filled(Rect::from_min_max(rail.min, pos2(played, rail.bottom())), radius, PLAYER_ORANGE);
+        p.rect_filled(Rect::from_min_max(rail.min, pos2(played, rail.bottom())), radius, player_accent());
 
         let cursor = ui.input(|i| i.pointer.interact_pos()).map(|q| q.x);
         let hovered = hovered && cursor.is_some();
         if hovered {
             if let Some(x) = cursor {
-                p.circle_filled(pos2(played, rail.center().y), 7.0, PLAYER_ORANGE);
+                p.circle_filled(pos2(played, rail.center().y), 7.0, player_accent());
                 p.circle_stroke(pos2(played, rail.center().y), 7.0, Stroke::new(2.0, Color32::BLACK));
                 let time = (x - track.left()) / track.width();
                 let label = mmss(time.clamp(0.0, 1.0) as f64 * total);
@@ -4251,11 +4331,17 @@ impl App {
                 );
             }
         }
-        if resp.clicked() || resp.dragged() {
+        if resp.clicked() || resp.dragged() || resp.drag_stopped() {
             if let Some(x) = cursor {
                 let time = ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * total;
                 if let Ok(pl) = player.lock() {
-                    pl.seek(time);
+                    // Arrastando: busca por keyframe, que responde na hora; ao soltar ou clicar, a
+                    // posição exata.
+                    if resp.dragged() {
+                        pl.seek(time);
+                    } else {
+                        pl.seek_exact(time);
+                    }
                 }
             }
         }
@@ -4297,14 +4383,14 @@ impl App {
                 }
             }
         }
-        p.rect_filled(track, CornerRadius::same(2), PLAYER_TRACK);
+        p.rect_filled(track, CornerRadius::same(2), player_track());
         let frac = if muted { 0.0 } else { (volume / 100.0).clamp(0.0, 1.0) as f32 };
         let top = track.bottom() - track.height() * frac;
         if frac > 0.0 {
             p.rect_filled(
                 Rect::from_min_max(pos2(track.left(), top), track.max),
                 CornerRadius::same(2),
-                PLAYER_ORANGE,
+                player_accent(),
             );
         }
         p.circle_filled(pos2(track.center().x, top), 6.0, WHITE());
@@ -4433,7 +4519,13 @@ impl App {
         let x = (anchor.right() - W).clamp(bounds.left() + 8.0, (bounds.right() - W - 8.0).max(bounds.left() + 8.0));
         let y = (anchor.top() - h).clamp(bounds.top() + 8.0, (bounds.bottom() - h - 8.0).max(bounds.top() + 8.0));
         let panel = Rect::from_min_size(pos2(x, y), vec2(W, h));
-        p.rect_filled(panel, CornerRadius::same(8), PLAYER_MENU);
+        p.rect_filled(panel, CornerRadius::same(8), player_panel());
+        p.rect_stroke(
+            panel,
+            CornerRadius::same(8),
+            Stroke::new(1.0, player_panel_border()),
+            StrokeKind::Inside,
+        );
 
         let mut action: Option<Act> = None;
         for (i, row) in rows.iter().enumerate() {
@@ -4482,7 +4574,7 @@ impl App {
                     p,
                     Rect::from_center_size(pos2(rect.right() - 22.0, cy), vec2(16.0, 16.0)),
                     Icon::Check,
-                    PLAYER_ORANGE,
+                    player_accent(),
                     2.0,
                 );
             }
@@ -5009,11 +5101,83 @@ impl App {
     }
 }
 
-/// Cores do player, iguais às do player de referência; não seguem o tema do app.
-const PLAYER_ORANGE: Color32 = Color32::from_rgb(0xff, 0x64, 0x0a);
-const PLAYER_TRACK: Color32 = Color32::from_rgb(0x4a, 0x4b, 0x4f);
-const PLAYER_BUFFER: Color32 = Color32::from_rgb(0x9a, 0x9b, 0xa0);
-const PLAYER_MENU: Color32 = Color32::from_rgb(0x27, 0x27, 0x27);
+/// Cores do player na paleta do app (DESIGN.md): o acento é o mesmo vermelho do resto da
+/// interface e o trilho usa os cinzas de borda/texto. O player fica sempre sobre o vídeo, então
+/// esses tons não seguem o tema claro.
+fn player_accent() -> Color32 {
+    PRIMARY()
+}
+
+fn player_track() -> Color32 {
+    Color32::from_rgb(0x27, 0x27, 0x2a)
+}
+
+fn player_buffer() -> Color32 {
+    Color32::from_rgb(0x71, 0x71, 0x7a)
+}
+
+fn player_panel() -> Color32 {
+    Color32::from_rgb(0x12, 0x12, 0x15)
+}
+
+fn player_panel_border() -> Color32 {
+    Color32::from_rgb(0x27, 0x27, 0x2a)
+}
+
+/// Posição vertical das legendas, em % da altura do vídeo (100 = base), para deixá-las 8 px
+/// acima da barra de 116 px do player.
+///
+/// Medido na tela: o mpv já deixa 5% de folga na base e cada ponto de `sub-pos` vale 1% da
+/// altura, então `base_da_legenda = 5% + (100 - pos)%`. Igualar isso a (116 + 8) px da barra
+/// dá `pos = 105 - 12400 / altura_do_vídeo`. Em 618,8 px isso dá 85 (a legenda sobe 124 px); em
+/// 1080 px dá 93,5 (sobe os mesmos 124 px, e não a altura toda como a porcentagem crua sugere).
+fn sub_pos_for(video_h: f32) -> f64 {
+    (105.0 - 12400.0 / video_h.max(1.0) as f64).clamp(50.0, 100.0)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SkipKind {
+    Opening,
+    Ending,
+}
+
+/// Capítulo de abertura/encerramento que cobre `pos` e o instante para onde pular (o começo do
+/// próximo capítulo, ou o fim do arquivo quando é o último).
+fn skip_chapter_at(chapters: &[player::Chapter], duration: f64, pos: f64) -> Option<(SkipKind, f64)> {
+    if duration <= 0.0 {
+        return None;
+    }
+    chapters.iter().enumerate().find_map(|(i, ch)| {
+        let kind = skip_kind(&ch.title)?;
+        let end = chapters.get(i + 1).map_or(duration, |next| next.start).min(duration);
+        // De 15 s a 7 min: fora disso é marcação de cena, não abertura/encerramento.
+        if !(15.0..=420.0).contains(&(end - ch.start)) || pos < ch.start || pos >= end {
+            return None;
+        }
+        Some((kind, end))
+    })
+}
+
+/// Título de capítulo que indica abertura ou encerramento; cada fonte escreve de um jeito, então
+/// vale a palavra (`OP 1`, `Opening`, `Abertura`, `ED`, `Ending`, `Encerramento`, `Créditos`...).
+fn skip_kind(title: &str) -> Option<SkipKind> {
+    for word in title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
+    {
+        match word {
+            "op" | "opening" | "intro" | "introducao" | "introdução" | "abertura" | "オープニング" => {
+                return Some(SkipKind::Opening)
+            }
+            "ed" | "ending" | "outro" | "encerramento" | "creditos" | "créditos" | "credits"
+            | "エンディング" => return Some(SkipKind::Ending),
+            _ => {}
+        }
+    }
+    None
+}
 
 /// Barra do player: 116 px de altura, 20 px de margem lateral, linha de transporte de 44 px em
 /// cima e tempo + linha do tempo embaixo (medidas do player de referência a 1889x816).
@@ -6476,8 +6640,44 @@ mod tests {
     }
 
     #[test]
-    fn grid_columns_follow_measured_breakpoints() {
-        assert_eq!(columns_for_width(600.0), 1);
+    fn capitulos_de_abertura_e_encerramento_sao_reconhecidos() {
+        for t in ["Opening", "OP 1", "Abertura", "Intro", "opening theme", "オープニング"] {
+            assert_eq!(skip_kind(t), Some(SkipKind::Opening), "{t}");
+        }
+        for t in ["Ending", "ED 2", "Encerramento", "Créditos", "Outro", "ending song", "エンディング"] {
+            assert_eq!(skip_kind(t), Some(SkipKind::Ending), "{t}");
+        }
+        for t in ["Chapter 01", "Prologo", "Preview", "Next Episode"] {
+            assert_eq!(skip_kind(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn botao_de_pular_so_aparece_dentro_do_capitulo() {
+        let chapters = [
+            player::Chapter { title: "Abertura".to_owned(), start: 60.0 },
+            player::Chapter { title: "Capítulo 1".to_owned(), start: 150.0 },
+            player::Chapter { title: "Encerramento".to_owned(), start: 1400.0 },
+        ];
+        assert_eq!(skip_chapter_at(&chapters, 1500.0, 30.0), None);
+        assert_eq!(skip_chapter_at(&chapters, 1500.0, 61.0), Some((SkipKind::Opening, 150.0)));
+        assert_eq!(skip_chapter_at(&chapters, 1500.0, 150.0), None);
+        // O encerramento é o último capítulo: pular leva ao fim do arquivo.
+        assert_eq!(skip_chapter_at(&chapters, 1500.0, 1401.0), Some((SkipKind::Ending, 1500.0)));
+        assert_eq!(skip_chapter_at(&chapters, 1500.0, 1500.0), None);
+    }
+
+    #[test]
+    fn posicao_das_legendas_acompanha_a_altura_do_video() {
+        // 618,8 px de vídeo (o player na janela) pede ~85%; 1080 px pede ~93,5%.
+        assert!((84.0..=86.0).contains(&sub_pos_for(618.8)));
+        assert!((93.0..=94.5).contains(&sub_pos_for(1080.0)));
+        // Vídeo muito baixo não empurra a legenda para fora do topo.
+        assert_eq!(sub_pos_for(100.0), 50.0);
+    }
+
+    #[test]
+    fn grid_columns_follow_measured_breakpoints() {        assert_eq!(columns_for_width(600.0), 1);
         assert_eq!(columns_for_width(639.9), 1);
         assert_eq!(columns_for_width(640.0), 2);
         assert_eq!(columns_for_width(1023.9), 2);

@@ -532,8 +532,10 @@ impl Player {
         self.set_pause(!self.paused());
     }
 
+    /// Pula `seconds` (positivo ou negativo) chegando no ponto **exato**: sem a flag `exact` o
+    /// mpv para no keyframe mais próximo e o salto varia com o GOP do arquivo (dava 8–12 s).
     pub fn skip(&self, seconds: f64) {
-        self.command(&["seek", &format!("{seconds:.0}"), "relative"]);
+        self.command(&["seek", &format!("{seconds:.0}"), "relative+exact"]);
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -547,6 +549,33 @@ impl Player {
     pub fn seek(&self, seconds: f64) {
         let v = format!("{seconds:.3}");
         self.command(&["seek", &v, "absolute"]);
+    }
+
+    /// Busca precisa (decodifica até o ponto); usada ao soltar a linha do tempo.
+    pub fn seek_exact(&self, seconds: f64) {
+        let v = format!("{seconds:.3}");
+        self.command(&["seek", &v, "absolute+exact"]);
+    }
+
+    /// Posição vertical das legendas em % da altura do vídeo (100 = base, o padrão do mpv).
+    /// Serve para subir a legenda enquanto a barra do player cobre a base do vídeo.
+    pub fn set_sub_pos(&self, percent: f64) {
+        self.command(&["set", "sub-pos", &format!("{percent:.1}")]);
+    }
+
+    /// Capítulos do arquivo (título e início). Vazio quando o container não traz capítulos —
+    /// abertura e encerramento vêm daqui.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        let Some(raw) = self.get_json("chapter-list") else { return Vec::new() };
+        let Some(list) = raw.as_array() else { return Vec::new() };
+        list.iter()
+            .filter_map(|c| {
+                Some(Chapter {
+                    title: c["title"].as_str().unwrap_or("").to_owned(),
+                    start: c["time"].as_f64()?,
+                })
+            })
+            .collect()
     }
 
     /// Faixas de áudio e legenda disponíveis, na ordem que o mpv reporta.
@@ -611,6 +640,12 @@ impl Drop for Player {
             }
         }
     }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Chapter {
+    pub title: String,
+    pub start: f64,
 }
 
 #[derive(Clone, PartialEq)]
