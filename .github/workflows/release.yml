@@ -265,27 +265,34 @@ jobs:
     needs: [windows, linux, macos]
     steps:
       # Os pacotes já foram anexados ao rascunho por cada job; aqui só publica.
-      # Sem `generate_release_notes`: com ele o GitHub ignora o `body` ao atualizar a release e as
-      # notas sairiam vazias (foi o que aconteceu na 0.5.7).
+      # Sem `generate_release_notes`: com ele o GitHub ignora as notas escritas à mão.
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: false
           prerelease: ${{ contains(github.ref_name, 'rc') }}
-          body: |
-            **Novidades na 0.6.0**
+      # Notas via gh release edit: quando o action encontra o rascunho criado por outro job da
+      # matriz, ele publica sem aplicar o body do with — a 0.6.0 saiu sem notas assim.
+      - name: Notas da release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **Novidades na 0.6.0**
 
-            - **Player com o desenho do player da Crunchyroll.** A barra deixou de ser um painel embaixo do vídeo e virou overlay sobre ele, com degradê preto de 116 px: transporte em ícones de 44 px (`play/pause`, próximo, volume, −10 s, +10 s), tempos em 14 px peso 700 nas pontas e trilho de 4 px com bolinha e balão do tempo no hover. Fechar, engrenagem e tela cheia ficam à direita, na ordem do player de referência. Em tela cheia, 3 s com o mouse parado escondem a barra e o cursor; qualquer movimento traz de volta, e a janela mantém o card no tamanho de antes.
-            - **Menu da engrenagem e volume novos.** O cartão de 320 px fica colado acima da barra, com linhas de 50 px e o valor à direita: Áudio, Legendas/CC e Velocidade abrem a lista de opções no mesmo cartão. O volume virou controle vertical no hover do ícone, e **Episódio anterior** entrou como linha do menu (o recurso continua, mesmo sem botão na barra).
-            - **Pular abertura e encerramento.** Quando o arquivo traz capítulos, o player reconhece a abertura e o encerramento pelo nome (`OP 1`, `Opening`, `Abertura`, `Intro`, `ED`, `Ending`, `Encerramento`, `Créditos`, kanas) e mostra **Pular abertura** / **Pular encerramento** acima da barra, à direita, só enquanto o vídeo está dentro do capítulo. Pular o encerramento leva ao fim do arquivo, então a fila já avança.
-            - **+10 s / −10 s precisos.** O mpv parava no keyframe mais próximo, então o salto variava de 8 a 12 s conforme o arquivo; agora a busca é exata (pausado em 1,250 s, +10 s para em 11,250 s). Arrastar a linha do tempo continua respondendo na hora e a posição exata entra ao soltar.
-            - **Cores na paleta do app**: o vermelho `#C41E3A` do resto da interface no trilho e no volume, em vez do laranja do player de referência.
-            - **Legendas sobem com a barra**: com os controles na tela a legenda fica acima deles e volta ao lugar quando a barra some, para não ficar atrás dos botões.
+          - **Player com o desenho do player da Crunchyroll.** A barra deixou de ser um painel embaixo do vídeo e virou overlay sobre ele, com degradê preto de 116 px: transporte em ícones de 44 px (`play/pause`, próximo, volume, −10 s, +10 s), tempos em 14 px peso 700 nas pontas e trilho de 4 px com bolinha e balão do tempo no hover. Fechar, engrenagem e tela cheia ficam à direita, na ordem do player de referência. Em tela cheia, 3 s com o mouse parado escondem a barra e o cursor; qualquer movimento traz de volta, e a janela mantém o card no tamanho de antes.
+          - **Menu da engrenagem e volume novos.** O cartão de 320 px fica colado acima da barra, com linhas de 50 px e o valor à direita: Áudio, Legendas/CC e Velocidade abrem a lista de opções no mesmo cartão. O volume virou controle vertical no hover do ícone, e **Episódio anterior** entrou como linha do menu (o recurso continua, mesmo sem botão na barra).
+          - **Pular abertura e encerramento.** Quando o arquivo traz capítulos, o player reconhece a abertura e o encerramento pelo nome (`OP 1`, `Opening`, `Abertura`, `Intro`, `ED`, `Ending`, `Encerramento`, `Créditos`, kanas) e mostra **Pular abertura** / **Pular encerramento** acima da barra, à direita, só enquanto o vídeo está dentro do capítulo. Pular o encerramento leva ao fim do arquivo, então a fila já avança.
+          - **+10 s / −10 s precisos.** O mpv parava no keyframe mais próximo, então o salto variava de 8 a 12 s conforme o arquivo; agora a busca é exata (pausado em 1,250 s, +10 s para em 11,250 s). Arrastar a linha do tempo continua respondendo na hora e a posição exata entra ao soltar.
+          - **Cores na paleta do app**: o vermelho `#C41E3A` do resto da interface no trilho e no volume, em vez do laranja do player de referência.
+          - **Legendas sobem com a barra**: com os controles na tela a legenda fica acima deles e volta ao lugar quando a barra some, para não ficar atrás dos botões.
 
-            Se você vem da 0.5.x, esta série também trouxe: Voltar e Avançar entendendo playlist, catálogo e busca; o player embutido tocando o acervo de novo (o `libmpv` empacotado não tem CA store no Windows, então o remoto passa pelo proxy local); o fim do episódio avançando a fila (evento `end-file` do mpv); o login abrindo o navegador com **Copiar link** de reserva e o leitor de mangá `.cbz`.
+          Se você vem da 0.5.x, esta série também trouxe: Voltar e Avançar entendendo playlist, catálogo e busca; o player embutido tocando o acervo de novo (o `libmpv` empacotado não tem CA store no Windows, então o remoto passa pelo proxy local); o fim do episódio avançando a fila (evento `end-file` do mpv); o login abrindo o navegador com **Copiar link** de reserva e o leitor de mangá `.cbz`.
 
-            **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`. Todos levam o `libmpv-2.dll` junto.
+          **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`. Todos levam o `libmpv-2.dll` junto.
 
-            **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.
+          **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.
 
-            **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
+          **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
+          NOTES
+          gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
