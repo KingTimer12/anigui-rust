@@ -4,6 +4,21 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [0.6.1] — 2026-11-30
+
+### Adicionado
+
+- **Pacotes de Linux arm64**: `.AppImage`, `.deb`, `.rpm` e `.tar.gz`, gerados no runner
+  `ubuntu-22.04-arm` do GitHub Actions (build nativo, mesma glibc 2.35 da x64).
+
+### Notas
+
+- O código é o mesmo da 0.6.0: os 14 pacotes daquela release seguem **byte por byte iguais** e o
+  número dentro do app continua 0.6.0. Esta release existe para acrescentar os quatro pacotes de
+  `arm64`.
+- O `BuildArch` do `.spec` do RPM virou `%{?anigui_arch}%{!?anigui_arch:x86_64}`, para o mesmo
+  arquivo gerar `aarch64` quando o workflow passa `--define "anigui_arch aarch64"`.
+
 ## [0.6.0] — 2026-11-29
 
 ### Adicionado

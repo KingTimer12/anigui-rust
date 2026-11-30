@@ -4,7 +4,7 @@ Release: 1
 Summary: Cliente desktop do acervo Anitsu Cloud
 License: MIT
 URL: https://github.com/SouBryan/anigui-rust
-BuildArch: x86_64
+BuildArch: %{?anigui_arch}%{!?anigui_arch:x86_64}
 AutoReqProv: no
 %define debug_package %{nil}
 

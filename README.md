@@ -34,6 +34,7 @@ Na [release mais recente](https://github.com/SouBryan/anigui-rust/releases/lates
 | Debian/Ubuntu/Mint | `AniGUI-rust-linux-x64.deb` | instalado em `/usr/bin`, usa o libmpv da distro |
 | Fedora/openSUSE | `AniGUI-rust-linux-x64.rpm` | idem, pacote RPM |
 | Linux | `AniGUI-rust-linux-x64.tar.gz` | portátil com libmpv junto |
+| Linux arm64 | `AniGUI-rust-linux-arm64.AppImage` | os mesmos quatro pacotes acima, para `arm64` (Raspberry Pi 4/5, servidores ARM, etc.) |
 | macOS Intel | `AniGUI-rust-macos-x64.dmg` | arrastar para Applications |
 | macOS Apple Silicon | `AniGUI-rust-macos-arm64.dmg` | arrastar para Applications |
 
@@ -43,7 +44,7 @@ No macOS o app não é assinado: se o Gatekeeper reclamar, use **botão direito 
 
 ## Requisitos
 
-- Windows 10/11 x64, macOS 11+ (Intel ou Apple Silicon; player embutido só no 15+) ou Linux x64 (X11 ou Wayland).
+- Windows 10/11 x64, macOS 11+ (Intel ou Apple Silicon; player embutido só no 15+) ou Linux x64/arm64 (X11 ou Wayland).
 - [Rust](https://rustup.rs) estável. No Windows, toolchain MSVC com Build Tools do Visual Studio ("Desenvolvimento para desktop com C++"); no Linux, `libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev`; no macOS, Xcode Command Line Tools.
 - Uma conta no Anitsu.
 

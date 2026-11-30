@@ -1,0 +1,168 @@
+name: release-linux-arm64
+
+# Publica uma release a partir de uma tag já publicada, acrescentando os quatro
+# pacotes de Linux arm64 e reutilizando os demais pacotes da release anterior
+# (mesmo código, mesmos binários). Roda só por disparo manual.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag da release a publicar
+        required: true
+        default: v0.6.1
+      reuse_from:
+        description: Release de onde copiar os outros pacotes
+        required: true
+        default: v0.6.0
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  arm64:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktopApp
+          key: linux-arm64
+      - name: Version
+        run: V="${{ inputs.tag }}"; echo "VERSION=${V#v}" >> $GITHUB_ENV
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxi-dev libxcursor-dev \
+            libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config xvfb libfuse2 rpm
+      - name: Build
+        run: cargo build --release --manifest-path desktopApp/Cargo.toml
+      - name: libmpv do distro
+        run: |
+          mkdir -p mpvpkg && cd mpvpkg
+          apt-get download libmpv1 || apt-get download libmpv2
+          dpkg-deb -x ./*.deb root
+          cp "$(find root -name 'libmpv.so.*' -type f | head -1)" ../libmpv.so
+          cd .. && file libmpv.so
+      - name: .AppDir (libmpv + deps)
+        run: |
+          APPDIR="$PWD/AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/applications"
+          mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          cp desktopApp/target/release/anigui-desktop "$APPDIR/usr/bin/"
+          cp libmpv.so "$APPDIR/usr/lib/"
+          ldd libmpv.so desktopApp/target/release/anigui-desktop | awk '{print $3}' | grep -E '^/' | sort -u | while read -r dep; do
+            case "$dep" in
+              */libc.so*|*/libm.so*|*/libdl.so*|*/libpthread.so*|*/librt.so*|*/ld-linux*|*/libgcc_s.so*|*/libstdc++.so*) continue ;;
+            esac
+            cp -n "$dep" "$APPDIR/usr/lib/" 2>/dev/null || true
+          done
+          cp packaging/linux/AppRun "$APPDIR/AppRun" && chmod +x "$APPDIR/AppRun"
+          cp packaging/linux/anigui.desktop "$APPDIR/anigui.desktop"
+          cp packaging/linux/anigui.desktop "$APPDIR/usr/share/applications/"
+          cp desktopApp/assets/anigui.png "$APPDIR/anigui.png"
+          cp desktopApp/assets/anigui.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/anigui.png"
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x appimagetool
+          ARCH=aarch64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir AniGUI-rust-linux-arm64.AppImage
+      - name: tar.gz portatil
+        run: |
+          mkdir -p port/aniGUI/lib
+          cp desktopApp/target/release/anigui-desktop port/aniGUI/
+          cp AppDir/usr/lib/* port/aniGUI/lib/
+          cp THIRD-PARTY.md port/aniGUI/
+          cat > port/aniGUI/anigui <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH
+          exec "$HERE/anigui-desktop" "$@"
+          EOF
+          chmod +x port/aniGUI/anigui port/aniGUI/anigui-desktop
+          tar -czf AniGUI-rust-linux-arm64.tar.gz -C port aniGUI
+      - name: .deb
+        run: |
+          mkdir -p stage/DEBIAN stage/usr/bin stage/usr/lib/anigui
+          mkdir -p stage/usr/share/applications stage/usr/share/icons/hicolor/256x256/apps
+          cp desktopApp/target/release/anigui-desktop stage/usr/lib/anigui/
+          cp packaging/linux/anigui stage/usr/bin/anigui
+          chmod +x stage/usr/bin/anigui stage/usr/lib/anigui/anigui-desktop
+          cp packaging/linux/anigui.desktop stage/usr/share/applications/
+          cp desktopApp/assets/anigui.png stage/usr/share/icons/hicolor/256x256/apps/anigui.png
+          printf '%s\n' \
+            "Package: anigui" \
+            "Version: $VERSION" \
+            "Section: video" \
+            "Priority: optional" \
+            "Architecture: arm64" \
+            "Depends: libmpv2 | libmpv1, libxkbcommon0, libxkbcommon-x11-0, libgl1" \
+            "Maintainer: Bryan <https://github.com/SouBryan/anigui-rust>" \
+            "Description: Cliente desktop do acervo Anitsu Cloud" \
+            " Navegacao por pastas, catalogo com capas, downloads com retomada," \
+            " playlists e player embutido via libmpv." \
+            > stage/DEBIAN/control
+          dpkg-deb --build --root-owner-group stage AniGUI-rust-linux-arm64.deb
+      - name: .rpm
+        run: |
+          STAGE="$PWD/stage-rpm"
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/anigui"
+          mkdir -p "$STAGE/usr/share/applications" "$STAGE/usr/share/icons/hicolor/256x256/apps"
+          cp desktopApp/target/release/anigui-desktop "$STAGE/usr/lib/anigui/"
+          cp packaging/linux/anigui "$STAGE/usr/bin/anigui"
+          chmod +x "$STAGE/usr/bin/anigui" "$STAGE/usr/lib/anigui/anigui-desktop"
+          cp packaging/linux/anigui.desktop "$STAGE/usr/share/applications/"
+          cp desktopApp/assets/anigui.png "$STAGE/usr/share/icons/hicolor/256x256/apps/anigui.png"
+          mkdir -p rpmbuild
+          rpmbuild --define "_topdir $PWD/rpmbuild" --define "stage $STAGE" --define "version $VERSION" \
+            --define "anigui_arch aarch64" -bb packaging/linux/anigui.spec
+          find rpmbuild/RPMS -name "*.rpm" -exec cp {} AniGUI-rust-linux-arm64.rpm \;
+          file AniGUI-rust-linux-arm64.rpm
+      - name: Smoke (xvfb, informativo)
+        run: |
+          timeout 120 xvfb-run -a -s "-screen 0 1280x900x24" ./desktopApp/target/release/anigui-desktop --smoke \
+            || echo "aviso: smoke sem GL no runner; build segue"
+      - name: Pacotes da release anterior
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p carry
+          gh release download "${{ inputs.reuse_from }}" --repo "$GITHUB_REPOSITORY" --pattern '*' --dir carry
+          ls -1 carry
+      - name: Publicar rascunho
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            AniGUI-rust-linux-arm64.AppImage
+            AniGUI-rust-linux-arm64.deb
+            AniGUI-rust-linux-arm64.rpm
+            AniGUI-rust-linux-arm64.tar.gz
+            carry/*
+      # Notas por `gh release edit`: o action-gh-release, ao publicar um rascunho que
+      # já existe, não aplica o `body` (mesmo motivo do job `release` do release.yml).
+      - name: Notas e publicacao
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          **Pacotes de Linux arm64**
+
+          Esta release acrescenta os quatro pacotes de **Linux arm64** — `.AppImage`, `.deb`, `.rpm` e `.tar.gz` — e mantém os 14 pacotes da 0.6.0 exatamente como estavam: o código não mudou, então os binários de Windows, Linux x64 e macOS são os mesmos arquivos, byte por byte. Por isso o número dentro do app continua **0.6.0**; esta é uma release de empacotamento, não de código.
+
+          Todos os arquivos foram gerados e anexados pelo workflow do GitHub Actions desta release.
+
+          **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`, mais os três de `arm64`. Todos levam o `libmpv-2.dll` junto.
+
+          **Linux**: `.AppImage`, `.deb`, `.rpm` e `.tar.gz` para `x64` e para `arm64` (o `arm64` é o novo aqui). AppImage e tar.gz levam o libmpv junto; `.deb`/`.rpm` usam o libmpv da distro.
+
+          **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo**; do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
+          NOTES
+          gh release edit "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --draft=false
