@@ -97,13 +97,28 @@ jobs:
             AniGUI-rust-windows-${{ matrix.arch }}.msi
 
   linux:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x64
+            appimage: x86_64
+            deb: amd64
+            rpm: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+            appimage: aarch64
+            deb: arm64
+            rpm: aarch64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktopApp
+          key: ${{ matrix.arch }}
       - name: Version
         run: V=${GITHUB_REF_NAME#v}; echo "VERSION=${V%%-*}" >> $GITHUB_ENV
       - name: Dependencies
@@ -139,9 +154,9 @@ jobs:
           cp packaging/linux/anigui.desktop "$APPDIR/usr/share/applications/"
           cp desktopApp/assets/anigui.png "$APPDIR/anigui.png"
           cp desktopApp/assets/anigui.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/anigui.png"
-          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage }}.AppImage
           chmod +x appimagetool
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir AniGUI-rust-linux-x64.AppImage
+          ARCH=${{ matrix.appimage }} APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir AniGUI-rust-linux-${{ matrix.arch }}.AppImage
       - name: tar.gz portatil
         run: |
           mkdir -p port/aniGUI/lib
@@ -156,7 +171,7 @@ jobs:
           exec "$HERE/anigui-desktop" "$@"
           EOF
           chmod +x port/aniGUI/anigui port/aniGUI/anigui-desktop
-          tar -czf AniGUI-rust-linux-x64.tar.gz -C port aniGUI
+          tar -czf AniGUI-rust-linux-${{ matrix.arch }}.tar.gz -C port aniGUI
       - name: .deb
         run: |
           mkdir -p stage/DEBIAN stage/usr/bin stage/usr/lib/anigui
@@ -171,14 +186,14 @@ jobs:
             "Version: $VERSION" \
             "Section: video" \
             "Priority: optional" \
-            "Architecture: amd64" \
+            "Architecture: ${{ matrix.deb }}" \
             "Depends: libmpv2 | libmpv1, libxkbcommon0, libxkbcommon-x11-0, libgl1" \
             "Maintainer: Bryan <https://github.com/SouBryan/anigui-rust>" \
             "Description: Cliente desktop do acervo Anitsu Cloud" \
             " Navegacao por pastas, catalogo com capas, downloads com retomada," \
             " playlists e player embutido via libmpv." \
             > stage/DEBIAN/control
-          dpkg-deb --build --root-owner-group stage AniGUI-rust-linux-x64.deb
+          dpkg-deb --build --root-owner-group stage AniGUI-rust-linux-${{ matrix.arch }}.deb
       - name: .rpm
         run: |
           STAGE="$PWD/stage-rpm"
@@ -190,10 +205,10 @@ jobs:
           cp packaging/linux/anigui.desktop "$STAGE/usr/share/applications/"
           cp desktopApp/assets/anigui.png "$STAGE/usr/share/icons/hicolor/256x256/apps/anigui.png"
           mkdir -p rpmbuild
-          rpmbuild --define "_topdir $PWD/rpmbuild" --define "stage $STAGE" --define "version $VERSION" \
+          rpmbuild --define "_topdir $PWD/rpmbuild" --define "stage $STAGE" --define "version $VERSION" --define "anigui_arch ${{ matrix.rpm }}" \
             -bb packaging/linux/anigui.spec
-          find rpmbuild/RPMS -name "*.rpm" -exec cp {} AniGUI-rust-linux-x64.rpm \;
-          ls -l AniGUI-rust-linux-x64.rpm
+          find rpmbuild/RPMS -name "*.rpm" -exec cp {} AniGUI-rust-linux-${{ matrix.arch }}.rpm \;
+          ls -l AniGUI-rust-linux-${{ matrix.arch }}.rpm
       - name: Smoke (xvfb, informativo)
         run: |
           xvfb-run -a -s "-screen 0 1280x900x24" ./desktopApp/target/release/anigui-desktop --smoke \
@@ -205,10 +220,10 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'rc') }}
           fail_on_unmatched_files: true
           files: |
-            AniGUI-rust-linux-x64.AppImage
-            AniGUI-rust-linux-x64.deb
-            AniGUI-rust-linux-x64.rpm
-            AniGUI-rust-linux-x64.tar.gz
+            AniGUI-rust-linux-${{ matrix.arch }}.AppImage
+            AniGUI-rust-linux-${{ matrix.arch }}.deb
+            AniGUI-rust-linux-${{ matrix.arch }}.rpm
+            AniGUI-rust-linux-${{ matrix.arch }}.tar.gz
 
   macos:
     strategy:
@@ -278,21 +293,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          **Novidades na 0.6.0**
+          **Novidades na 0.6.2**
 
-          - **Player com o desenho do player da Crunchyroll.** A barra deixou de ser um painel embaixo do vídeo e virou overlay sobre ele, com degradê preto de 116 px: transporte em ícones de 44 px (`play/pause`, próximo, volume, −10 s, +10 s), tempos em 14 px peso 700 nas pontas e trilho de 4 px com bolinha e balão do tempo no hover. Fechar, engrenagem e tela cheia ficam à direita, na ordem do player de referência. Em tela cheia, 3 s com o mouse parado escondem a barra e o cursor; qualquer movimento traz de volta, e a janela mantém o card no tamanho de antes.
-          - **Menu da engrenagem e volume novos.** O cartão de 320 px fica colado acima da barra, com linhas de 50 px e o valor à direita: Áudio, Legendas/CC e Velocidade abrem a lista de opções no mesmo cartão. O volume virou controle vertical no hover do ícone, e **Episódio anterior** entrou como linha do menu (o recurso continua, mesmo sem botão na barra).
-          - **Pular abertura e encerramento.** Quando o arquivo traz capítulos, o player reconhece a abertura e o encerramento pelo nome (`OP 1`, `Opening`, `Abertura`, `Intro`, `ED`, `Ending`, `Encerramento`, `Créditos`, kanas) e mostra **Pular abertura** / **Pular encerramento** acima da barra, à direita, só enquanto o vídeo está dentro do capítulo. Pular o encerramento leva ao fim do arquivo, então a fila já avança.
-          - **+10 s / −10 s precisos.** O mpv parava no keyframe mais próximo, então o salto variava de 8 a 12 s conforme o arquivo; agora a busca é exata (pausado em 1,250 s, +10 s para em 11,250 s). Arrastar a linha do tempo continua respondendo na hora e a posição exata entra ao soltar.
-          - **Cores na paleta do app**: o vermelho `#C41E3A` do resto da interface no trilho e no volume, em vez do laranja do player de referência.
-          - **Legendas sobem com a barra**: com os controles na tela a legenda fica acima deles e volta ao lugar quando a barra some, para não ficar atrás dos botões.
+          - **Volume do player**: o controle vertical não fecha mais quando o mouse sobe do ícone para o slider — ele fica aberto enquanto o mouse está no ícone **ou no próprio controle**. As setas **↑/↓** mudam o volume: toque muda 5%, segurando 1 s passa a mudar 10% a cada 0,25 s. Um balão mostra a porcentagem atual.
+          - **Volume salvo por tipo**: vídeo e áudio guardam o próprio valor (os dois começam em 70%) e o ajuste de um episódio vale para os seguintes, inclusive depois de fechar o app.
+          - **Linux arm64 passa a ser padrão**: os quatro pacotes de Linux arm64 (`AppImage`, `.deb`, `.rpm`, `.tar.gz`) agora saem no mesmo pipeline dos outros, em todo release.
 
-          Se você vem da 0.5.x, esta série também trouxe: Voltar e Avançar entendendo playlist, catálogo e busca; o player embutido tocando o acervo de novo (o `libmpv` empacotado não tem CA store no Windows, então o remoto passa pelo proxy local); o fim do episódio avançando a fila (evento `end-file` do mpv); o login abrindo o navegador com **Copiar link** de reserva e o leitor de mangá `.cbz`.
+          **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`, mais os três de `arm64`. Todos levam o `libmpv-2.dll` junto.
 
-          **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`. Todos levam o `libmpv-2.dll` junto.
+          **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto — em `x64` e em `arm64`.
 
-          **Linux**: `.AppImage` (qualquer distro, libmpv embutido), `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora/openSUSE) e `.tar.gz` portátil com o libmpv junto.
-
-          **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
-          NOTES
+          **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.          NOTES
           gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

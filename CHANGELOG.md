@@ -4,6 +4,22 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [0.6.2] — 2026-11-30
+
+### Adicionado
+
+- **Volume pelas setas**: ↑/↓ mudam o volume do player — toque muda 5%, segurando 1 s passa a
+  mudar 10% a cada 0,25 s. Um balão mostra a porcentagem por 1,6 s acima do ícone/painel.
+- **Volume salvo por tipo**: `settings.volume_video` e `settings.volume_audio` (padrão 70) são
+  aplicados ao abrir cada arquivo, então o ajuste de um episódio vale para os seguintes.
+- **Linux arm64 no pipeline principal**: a matriz do job `linux` passou a ser `x64` + `arm64`
+  (`ubuntu-22.04-arm`), então todo release sai com os 18 pacotes. O workflow manual
+  `release-linux-arm64` (usado na 0.6.1) foi removido.
+
+### Corrigido
+
+- **O controle de volume não fecha mais no meio do caminho**: fica aberto com o mouse no ícone
+  ou no próprio controle (antes só o ícone contava, e o slider sumia ao subir o mouse).
 ## [0.6.1] — 2026-11-30
 
 ### Adicionado
