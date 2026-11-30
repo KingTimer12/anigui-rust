@@ -134,18 +134,26 @@ jobs:
           gh release download "${{ inputs.reuse_from }}" --repo "$GITHUB_REPOSITORY" --pattern '*' --dir carry
           ls -1 carry
       - name: Publicar rascunho
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag }}
-          target_commitish: ${{ github.sha }}
-          draft: true
-          fail_on_unmatched_files: true
-          files: |
-            AniGUI-rust-linux-arm64.AppImage
-            AniGUI-rust-linux-arm64.deb
-            AniGUI-rust-linux-arm64.rpm
-            AniGUI-rust-linux-arm64.tar.gz
-            carry/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "$TAG" --target "$GITHUB_SHA"
+          for f in AniGUI-rust-linux-arm64.* carry/*; do
+            echo "subindo $f"
+            ok=0
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber; then ok=1; break; fi
+              echo "tentativa $attempt falhou para $f; repetindo"
+              sleep 15
+            done
+            [ "$ok" = 1 ] || { echo "falhou de vez: $f"; exit 1; }
+          done
+          expected=$(( $(ls -1 carry | wc -l) + 4 ))
+          got=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          echo "assets na release: $got (esperado $expected)"
+          [ "$got" -eq "$expected" ]
       # Notas por `gh release edit`: o action-gh-release, ao publicar um rascunho que
       # já existe, não aplica o `body` (mesmo motivo do job `release` do release.yml).
       - name: Notas e publicacao
