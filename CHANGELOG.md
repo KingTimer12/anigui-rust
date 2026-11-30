@@ -124,7 +124,7 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 - **Clicar no overlay do player não atravessa mais para a interface** (o clique caía no acervo
   escondido atrás).
 - **O campo de busca não perde mais o clique para o breadcrumb**: a área de clique do cabeçalho é
-  recortada pelo clip, como manda a regra da §8 do `documentação interna`.
+  recortada pelo clip, como manda a regra de recorte (§8 da documentação interna).
 - **`.cbz` não cai mais no player**: antes o mpv abria o zip como se fosse vídeo.
 - **Vazamento de mpv por episódio**: `Player` agora implementa `Drop` e libera o render context e o
   handle do mpv.
@@ -145,7 +145,7 @@ versionamento semântico a partir da 0.3.0. O texto publicado de cada release fi
 
 ### Documentação
 
-- `documentação interna`: documentação de desenvolvimento (arquitetura, módulos, fluxos, persistência, CI,
+- Documentação de desenvolvimento (arquitetura, módulos, fluxos, persistência, CI,
   testes, limitações e convenções).
 - `CHANGELOG.md`: histórico de versões que antes só existia nas notas do GitHub.
 - `THIRD-PARTY.md`: corrige o build do libmpv em uso (2026-11-22, x64 e ARM64, com SHA-256 de cada

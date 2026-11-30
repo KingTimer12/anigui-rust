@@ -89,7 +89,7 @@ Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` no Windows, `~/Library/Applicatio
 
 ## Documentação para desenvolvimento
 
-Arquitetura, módulos, fluxos, persistência, CI e convenções: [documentação interna](documentação interna). Histórico de versões: [CHANGELOG.md](CHANGELOG.md).
+A documentação de arquitetura, módulos, fluxos, persistência, CI e convenções fica com o mantenedor, fora do repositório. Histórico de versões: [CHANGELOG.md](CHANGELOG.md).
 
 ## Licenças e créditos
 
