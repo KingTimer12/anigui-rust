@@ -80,11 +80,12 @@ Clique em **Entrar com Discord** e autorize a conta que você já usa no Anitsu.
 | --- | --- |
 | Espaço | pausa e retoma |
 | ← / → | volta ou avança 10 s |
+| ↑ / ↓ | volume: toque muda 5%, segurando muda 10% a cada 0,25 s (mostra a % no balão) |
 | F | tela cheia |
 | M | mudo |
 | Esc | sai da tela cheia |
 
-Na barra: play/pause, próximo, volume (clique muda, o hover abre o controle vertical), −10 s/+10 s, tempo, menu (áudio, legendas e velocidade) e tela cheia. Em tela cheia a barra e o cursor somem depois de 3 s com o mouse parado. Quando o arquivo tem capítulos de abertura ou encerramento, aparece **Pular abertura**/**Pular encerramento** acima da barra — só enquanto o vídeo está dentro do capítulo.
+Na barra: play/pause, próximo, volume (clique muda, o hover abre o controle vertical; o balão mostra a porcentagem), −10 s/+10 s, tempo, menu (áudio, legendas e velocidade) e tela cheia. O volume é salvo por tipo — vídeo e áudio guardam o próprio valor, ambos começando em 70% — então o ajuste de um episódio vale para os próximos. Em tela cheia a barra e o cursor somem depois de 3 s com o mouse parado. Quando o arquivo tem capítulos de abertura ou encerramento, aparece **Pular abertura**/**Pular encerramento** acima da barra — só enquanto o vídeo está dentro do capítulo.
 
 Onde ficam seus dados: `%LOCALAPPDATA%\AniGUI` no Windows, `~/Library/Application Support/AniGUI` no macOS e `~/.local/share/AniGUI` no Linux (preferências, fila de downloads, playlists e cache do catálogo).
 

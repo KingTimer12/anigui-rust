@@ -18,6 +18,16 @@ pub struct Settings {
     pub vlc_path: String,
     #[serde(default)]
     pub catalog: bool,
+    /// Volume do player para vídeo, em % (0-100). Padrão 70.
+    #[serde(default = "default_volume")]
+    pub volume_video: u32,
+    /// Volume do player para áudio, em % (0-100). Independente do de vídeo.
+    #[serde(default = "default_volume")]
+    pub volume_audio: u32,
+}
+
+fn default_volume() -> u32 {
+    70
 }
 
 fn default_theme() -> String {
@@ -39,6 +49,8 @@ impl Default for Settings {
             mpv_path: String::new(),
             vlc_path: String::new(),
             catalog: false,
+            volume_video: default_volume(),
+            volume_audio: default_volume(),
         }
     }
 }
@@ -58,6 +70,8 @@ impl Settings {
         }
         self.mpv_path = self.mpv_path.trim().to_owned();
         self.vlc_path = self.vlc_path.trim().to_owned();
+        self.volume_video = self.volume_video.min(100);
+        self.volume_audio = self.volume_audio.min(100);
         self
     }
 }
@@ -102,5 +116,15 @@ mod tests {
         assert_eq!(s.theme, "dark");
         assert_eq!(s.player, "embedded");
         assert!(!s.catalog);
+    }
+
+    #[test]
+    fn volume_defaults_to_70_and_clamps() {
+        let s: Settings = serde_json::from_str(r#"{"download_dir":"D","threads":2,"concurrency":3}"#).unwrap();
+        assert_eq!(s.volume_video, 70);
+        assert_eq!(s.volume_audio, 70);
+        let s = Settings { volume_video: 130, volume_audio: 0, ..Settings::default() }.clamped();
+        assert_eq!(s.volume_video, 100);
+        assert_eq!(s.volume_audio, 0);
     }
 }

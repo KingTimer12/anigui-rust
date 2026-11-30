@@ -256,6 +256,12 @@ struct App {
     player_volume_drag: bool,
     /// Último instante com o mouse no volume: o controle fica aberto um instante ao sair.
     player_volume_at: f64,
+    /// Última mudança de volume: o balão com a porcentagem fica na tela um instante.
+    player_volume_hint_at: f64,
+    /// Teclas de volume seguradas (setas): toque = 5%, segurando = 10% a cada 0,25 s.
+    player_vol_keys: VolumeKeys,
+    /// Arquivo atual é só áudio: guarda volume separado do de vídeo.
+    player_audio: bool,
     /// Posição vertical aplicada às legendas (100 = base do vídeo, padrão do mpv).
     player_sub_pos: f64,
     /// Capítulos do arquivo atual (abertura/encerramento), lidos quando a duração aparece.
@@ -366,6 +372,9 @@ impl App {
             player_controls_at: 0.0,
             player_volume_drag: false,
             player_volume_at: 0.0,
+            player_volume_hint_at: 0.0,
+            player_vol_keys: VolumeKeys::default(),
+            player_audio: false,
             player_sub_pos: 100.0,
             player_chapters: Vec::new(),
             player_chapters_for: (String::new(), 0.0),
@@ -1260,8 +1269,11 @@ impl App {
 
     fn open_player_url(&mut self, ctx: &egui::Context, url: String, title: String, cookie: Option<String>) {
         self.player_proxy = None;
+        self.player_audio = is_audio(&title);
+        let volume = self.saved_player_volume();
         match player::Player::new(ctx.clone(), url, cookie) {
             Ok(p) => {
+                p.set_volume(volume as f64);
                 self.player = Some(Arc::new(Mutex::new(p)));
                 self.player_title = title;
                 self.player_hidden = false;
@@ -3965,6 +3977,24 @@ impl App {
             if esc && fullscreen {
                 self.set_player_fullscreen(ui.ctx(), false);
             }
+            // Volume pelas setas: toque = 5%; segurando mais de 1 s, 10% a cada 0,25 s.
+            let (up_pressed, down_pressed, up_held, down_held) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_down(egui::Key::ArrowUp),
+                    i.key_down(egui::Key::ArrowDown),
+                )
+            });
+            let dir = if up_pressed { 1.0 } else if down_pressed { -1.0 } else { 0.0 };
+            let held = if self.player_vol_keys.dir > 0.0 { up_held } else { down_held };
+            let current = player.lock().map(|p| p.volume()).unwrap_or(70.0);
+            if let Some(v) = self.player_vol_keys.step(dir, held, now, current) {
+                self.apply_player_volume(&player, v, now);
+            }
+            if self.player_vol_keys.pressed_at > 0.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
         }
 
         // O card mantém o tamanho de sempre; por dentro o vídeo é 16:9 e a barra cobre a base dele.
@@ -4121,9 +4151,15 @@ impl App {
                 self.queue_step(ui.ctx(), 1);
             }
             let vol_r = box_at(bars.row.left() + 88.0);
+            let vol_panel = volume_panel_rect(vol_r);
+            // Aberto enquanto o mouse estiver no ícone **ou no próprio controle**: antes ele fechava
+            // no meio do caminho, porque o ícone deixa de estar em hover quando o mouse sobe.
+            let pointer_over = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|q| vol_r.contains(q) || vol_panel.contains(q));
             let vol_resp = ui
                 .interact(vol_r, ui.scope_id().with("player-volume"), Sense::click())
-                .on_hover_text("Mudo (M)");
+                .on_hover_text("Mudo (M) · volume com ↑ ↓");
             if vol_resp.clicked() {
                 if let Ok(pl) = player.lock() {
                     pl.toggle_mute();
@@ -4131,8 +4167,12 @@ impl App {
             }
             let vol_color = if vol_resp.hovered() { WHITE() } else { Color32::from_white_alpha(235) };
             player_icon(p, vol_r, if muted { Icon::VolumeX } else { Icon::Volume }, vol_color, 22.0);
-            if vol_resp.hovered() || self.player_volume_drag || now - self.player_volume_at < 0.4 {
-                self.player_volume_ui(ui, p, vol_r, &player, volume, muted);
+            let volume_open = pointer_over || self.player_volume_drag || now - self.player_volume_at < 0.4;
+            if volume_open {
+                self.player_volume_ui(ui, p, vol_panel, &player, volume, muted);
+            }
+            if now - self.player_volume_hint_at < 1.6 {
+                volume_popup(p, vol_r, vol_panel, video, volume, volume_open);
             }
             for (slot, icon, label, delta) in [
                 (3usize, Icon::Back10, "Voltar 10s", -10.0),
@@ -4347,23 +4387,50 @@ impl App {
         }
     }
 
+    /// Volume salvo do tipo atual: vídeo e áudio têm valores próprios, ambos começam em 70%.
+    fn saved_player_volume(&self) -> u32 {
+        if self.player_audio {
+            self.settings.volume_audio
+        } else {
+            self.settings.volume_video
+        }
+    }
+
+    /// Aplica o volume (slider ou teclas), guarda no tipo certo e marca o balão com a %.
+    fn apply_player_volume(&mut self, player: &player::SharedPlayer, value: f64, now: f64) {
+        let value = value.clamp(0.0, 100.0).round();
+        if let Ok(pl) = player.lock() {
+            pl.set_volume(value);
+            if pl.muted() && value > 0.0 {
+                pl.toggle_mute();
+            }
+        }
+        let slot =
+            if self.player_audio { &mut self.settings.volume_audio } else { &mut self.settings.volume_video };
+        if *slot != value as u32 {
+            *slot = value as u32;
+            let _ = settings::save(&self.settings);
+        }
+        self.player_volume_hint_at = now;
+        self.player_controls_at = now;
+    }
+
     /// Volume no hover do ícone: controle vertical de 100 px sobre o botão, como no player de
     /// referência (o slider horizontal do app sumiu da barra).
     fn player_volume_ui(
         &mut self,
         ui: &mut egui::Ui,
         p: &egui::Painter,
-        anchor: Rect,
+        panel: Rect,
         player: &player::SharedPlayer,
         volume: f64,
         muted: bool,
     ) {
-        let panel =
-            Rect::from_min_size(pos2(anchor.center().x - 22.0, anchor.top() - 108.0), vec2(44.0, 100.0));
         p.rect_filled(panel, CornerRadius::same(8), Color32::from_black_alpha(215));
         let resp = ui.interact(panel, ui.scope_id().with("player-volume-slider"), Sense::click_and_drag());
+        let now = ui.input(|i| i.time);
         if resp.hovered() || resp.dragged() {
-            self.player_volume_at = ui.input(|i| i.time);
+            self.player_volume_at = now;
         }
         if resp.drag_started() {
             self.player_volume_drag = true;
@@ -4375,12 +4442,7 @@ impl App {
         if resp.dragged() || resp.clicked() {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let v = ((track.bottom() - pos.y) / track.height()).clamp(0.0, 1.0) * 100.0;
-                if let Ok(pl) = player.lock() {
-                    pl.set_volume(v as f64);
-                    if muted && v > 0.0 {
-                        pl.toggle_mute();
-                    }
-                }
+                self.apply_player_volume(player, v as f64, now);
             }
         }
         p.rect_filled(track, CornerRadius::same(2), player_track());
@@ -5228,6 +5290,76 @@ fn vgradient(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
 
 fn player_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32, size: f32) {
     icons::draw(p, Rect::from_center_size(rect.center(), vec2(size, size)), icon, color, 2.0);
+}
+
+/// Volume pelas setas: toque muda 5%; segurando, a partir de 1 s, 10% a cada 0,25 s.
+const VOLUME_TAP: f64 = 5.0;
+const VOLUME_HOLD: f64 = 10.0;
+const VOLUME_HOLD_AFTER: f64 = 1.0;
+const VOLUME_HOLD_EVERY: f64 = 0.25;
+
+/// Volume depois de um passo, preso entre 0 e 100%.
+fn volume_after(current: f64, delta: f64) -> f64 {
+    (current + delta).clamp(0.0, 100.0)
+}
+
+/// Estado das setas de volume: toque aplica 5%; segurando, 10% a partir de 1 s, a cada 0,25 s.
+#[derive(Clone, Copy, Default)]
+struct VolumeKeys {
+    pressed_at: f64,
+    dir: f64,
+    next_at: f64,
+}
+
+impl VolumeKeys {
+    /// Novo volume a aplicar agora, ou `None` enquanto não é hora de outro passo.
+    fn step(&mut self, dir: f64, held: bool, now: f64, current: f64) -> Option<f64> {
+        if dir != 0.0 && self.pressed_at == 0.0 {
+            self.pressed_at = now;
+            self.dir = dir;
+            self.next_at = now + VOLUME_HOLD_AFTER;
+            return Some(volume_after(current, dir * VOLUME_TAP));
+        }
+        if self.pressed_at == 0.0 {
+            return None;
+        }
+        if !held {
+            self.pressed_at = 0.0;
+            return None;
+        }
+        if now >= self.next_at {
+            self.next_at = now + VOLUME_HOLD_EVERY;
+            return Some(volume_after(current, self.dir * VOLUME_HOLD));
+        }
+        None
+    }
+}
+
+/// Retângulo do controle vertical de volume, aberto acima do ícone (44x100, como a referência).
+fn volume_panel_rect(anchor: Rect) -> Rect {
+    Rect::from_min_size(pos2(anchor.center().x - 22.0, anchor.top() - 108.0), vec2(44.0, 100.0))
+}
+
+/// Balão com a porcentagem atual do volume, no desenho da barra (preto translúcido com borda).
+/// Fica acima do controle quando ele está aberto, senão acima do próprio ícone.
+fn volume_popup(
+    p: &egui::Painter,
+    anchor: Rect,
+    panel: Rect,
+    video: Rect,
+    volume: f64,
+    panel_open: bool,
+) {
+    let label = format!("{:.0}%", volume.clamp(0.0, 100.0));
+    let tw = text_width_p(p, &label, font(12.0, 700));
+    let size = vec2(tw + 18.0, 22.0);
+    let bottom = (if panel_open { panel.top() } else { anchor.top() }) - 8.0;
+    let x = (anchor.center().x - size.x / 2.0).clamp(video.left() + 4.0, video.right() - size.x - 4.0);
+    let y = (bottom - size.y).max(video.top() + 4.0);
+    let rect = Rect::from_min_size(pos2(x, y), size);
+    p.rect_filled(rect, CornerRadius::same(6), Color32::from_black_alpha(215));
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, player_panel_border()), StrokeKind::Inside);
+    text(p, pos2(rect.center().x - tw / 2.0, rect.center().y - 7.5), &label, font(12.0, 700), WHITE());
 }
 
 /// Botão do player: 44x44, ícone branco e realce redondo de 10% no hover.
@@ -6639,6 +6771,47 @@ mod tests {
         assert!(g.track.top() >= g.bar.top() && g.track.bottom() <= g.bar.bottom());
     }
 
+    #[test]
+    fn volume_por_setas_segue_o_spec_e_para_nas_pontas() {
+        assert_eq!(VOLUME_TAP, 5.0);
+        assert_eq!(VOLUME_HOLD, 10.0);
+        assert_eq!(volume_after(50.0, VOLUME_TAP), 55.0);
+        assert_eq!(volume_after(100.0, VOLUME_TAP), 100.0);
+        assert_eq!(volume_after(3.0, -VOLUME_HOLD), 0.0);
+    }
+
+    #[test]
+    fn painel_do_volume_fica_inteiro_acima_do_icone() {
+        let icon = Rect::from_min_size(pos2(100.0, 500.0), vec2(44.0, 44.0));
+        let panel = volume_panel_rect(icon);
+        assert_eq!(panel.width(), 44.0);
+        assert_eq!(panel.height(), 100.0);
+        assert_eq!(panel.bottom(), icon.top() - 8.0);
+        assert_eq!(panel.center().x, icon.center().x);
+        // O mouse sobre o painel (e não sobre o ícone) mantém o controle aberto.
+        assert!(panel.contains(pos2(icon.center().x, panel.center().y)));
+    }
+
+    #[test]
+    fn setas_de_volume_5_no_toque_e_10_segurando() {
+        let mut k = VolumeKeys::default();
+        // Toque: 5% e solta.
+        assert_eq!(k.step(1.0, true, 10.0, 70.0), Some(75.0));
+        assert_eq!(k.step(0.0, false, 10.1, 75.0), None);
+        assert_eq!(k.pressed_at, 0.0);
+        // Segurando: nada até 1 s; depois 10% a cada 0,25 s.
+        let mut k = VolumeKeys::default();
+        assert_eq!(k.step(-1.0, true, 20.0, 70.0), Some(65.0));
+        assert_eq!(k.step(0.0, true, 20.9, 65.0), None);
+        assert_eq!(k.step(0.0, true, 21.0, 65.0), Some(55.0));
+        assert_eq!(k.step(0.0, true, 21.2, 55.0), None);
+        assert_eq!(k.step(0.0, true, 21.25, 55.0), Some(45.0));
+        // Na ponta, o volume para em 0 e em 100.
+        let mut k = VolumeKeys::default();
+        assert_eq!(k.step(-1.0, true, 30.0, 2.0), Some(0.0));
+        let mut k = VolumeKeys::default();
+        assert_eq!(k.step(1.0, true, 30.0, 99.0), Some(100.0));
+    }
     #[test]
     fn capitulos_de_abertura_e_encerramento_sao_reconhecidos() {
         for t in ["Opening", "OP 1", "Abertura", "Intro", "opening theme", "オープニング"] {
