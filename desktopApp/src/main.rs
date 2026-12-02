@@ -3230,7 +3230,7 @@ impl App {
         self.player = None;
         self.player_proxy = None;
         // shortcut: o cache guarda um cbz inteiro por capítulo e nunca é limpo; limpar quando começar a incomodar.
-        let file = reader_cache_dir().join(safe_name(&title));
+        let file = reader_cache_file(&remote, &title);
         self.reader = Some(Reader {
             title,
             file: file.clone(),
@@ -5734,6 +5734,32 @@ fn reader_cache_dir() -> std::path::PathBuf {
     vault::data_dir().join("leitor")
 }
 
+/// Inclui hash do caminho remoto para capítulos homônimos de pastas diferentes não colidirem.
+fn reader_cache_file(remote: &str, title: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(remote.as_bytes());
+    let mut prefix = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(prefix, "{b:02x}");
+    }
+    let clean = safe_name(title);
+    let suffix = if clean.chars().count() > 100 {
+        let ext = std::path::Path::new(&clean)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.chars().count() <= 12)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let keep = 100usize.saturating_sub(ext.chars().count());
+        format!("{}{ext}", clean.chars().take(keep).collect::<String>())
+    } else {
+        clean
+    };
+    reader_cache_dir().join(format!("{prefix}-{suffix}"))
+}
+
 /// Nomes das páginas de imagem dentro do cbz, em ordem natural (1, 2, 10).
 fn cbz_pages(path: &std::path::Path) -> Result<Vec<String>, String> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
@@ -7241,5 +7267,15 @@ mod tests {
         assert_eq!(jobs[0].done, 100);
         assert!(!jobs[1].finished);
         assert_eq!(jobs[1].done, 0);
+    }
+
+    #[test]
+    fn reader_cache_separates_same_title_from_different_folders() {
+        let a = reader_cache_file("Mangás/Mangá A/Capítulo 01.cbz", "Capítulo 01.cbz");
+        let b = reader_cache_file("Mangás/Mangá B/Capítulo 01.cbz", "Capítulo 01.cbz");
+        let a2 = reader_cache_file("Mangás/Mangá A/Capítulo 01.cbz", "Capítulo 01.cbz");
+        assert_ne!(a, b);
+        assert_eq!(a, a2);
+        assert!(a.file_name().unwrap().to_string_lossy().ends_with("Capítulo 01.cbz"));
     }
 }
