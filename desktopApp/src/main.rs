@@ -3119,12 +3119,7 @@ impl App {
             .into_iter()
             .filter(|e| match self.catalog_letter {
                 None => true,
-                Some(letter) => e
-                    .name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase() == letter)
-                    .unwrap_or(false),
+                Some(letter) => catalog::initial_letter(&e.name) == Some(letter),
             })
             .collect();
 
