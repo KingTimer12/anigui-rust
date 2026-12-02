@@ -575,7 +575,7 @@ impl App {
                     let cb: &(dyn Fn(u64, u64) + Send + Sync) = &report;
                     result = client.download_parallel(&remote, &dest, settings.threads, cb, &cancel, &pause);
                     if matches!(result, Err(anitsu::Error::RangeIgnored)) {
-                        clear_parallel_parts(&dest, settings.threads as usize);
+                        anitsu::clear_parallel_parts(&dest);
                         result = client.download(&remote, &dest, &mut report, &cancel, &pause);
                     }
                 } else {
@@ -5898,17 +5898,6 @@ fn release(gate: &Gate) {
     cv.notify_one();
 }
 
-fn clear_parallel_parts(dest: &std::path::Path, ranges: usize) {
-    for i in 0..ranges.max(1) {
-        let mut os = dest.as_os_str().to_owned();
-        os.push(format!(".part.{i}"));
-        let _ = std::fs::remove_file(std::path::PathBuf::from(os));
-    }
-    let mut joined = dest.as_os_str().to_owned();
-    joined.push(".part.final");
-    let _ = std::fs::remove_file(std::path::PathBuf::from(joined));
-}
-
 /// Segundo clique do duplo clique numa pasta: a pasta já abriu no primeiro, então o
 /// segundo cai na tela de carregamento e só o relógio diz que era duplo clique.
 fn is_folder_double(elapsed: f64, any_click: bool) -> bool {
@@ -6509,10 +6498,7 @@ fn dl_cmd(path: String, resume: bool, stop_at: Option<u64>, ranges: u32) -> efra
     if !resume {
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(format!("{}.part", dest.display()));
-        for i in 0..8 {
-            let _ = std::fs::remove_file(format!("{}.part.{i}", dest.display()));
-        }
-        let _ = std::fs::remove_file(format!("{}.part.final", dest.display()));
+        anitsu::clear_parallel_parts(&dest);
     }
     println!("DEST={} ranges={ranges} resume={resume}", dest.display());
 
@@ -6539,7 +6525,7 @@ fn dl_cmd(path: String, resume: bool, stop_at: Option<u64>, ranges: u32) -> efra
         let cb: &(dyn Fn(u64, u64) + Send + Sync) = &report;
         result = client.download_parallel(&path, &dest, ranges, cb, &cancel, &pause);
         if matches!(result, Err(anitsu::Error::RangeIgnored)) {
-            clear_parallel_parts(&dest, ranges as usize);
+            anitsu::clear_parallel_parts(&dest);
             result = client.download(&path, &dest, &mut report, &cancel, &pause);
         }
     } else {

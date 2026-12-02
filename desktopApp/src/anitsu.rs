@@ -8,6 +8,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BASE: &str = "https://nuvem.anitsu.moe";
+const MAX_PARALLEL_PARTS: usize = 8;
+
+#[derive(Serialize, Deserialize)]
+struct PartMeta {
+    path: String,
+    total: u64,
+    chunks: Vec<(u64, u64)>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FileInfo {
@@ -190,9 +198,19 @@ impl Client {
         use std::sync::atomic::Ordering;
 
         let total = self.probe(path)?.total;
-        let mut part_os = dest.as_os_str().to_owned();
-        part_os.push(".part");
-        let part = std::path::PathBuf::from(part_os);
+        let part = suffix_path(dest, ".part");
+        // Ao trocar de threads > 1 para 1, aproveita `.part.0` se for do mesmo arquivo e limpa sobras.
+        if !part.exists() {
+            if let Some(meta) = read_part_meta(dest) {
+                if meta.path == path && meta.total == total {
+                    let p0 = part_path(dest, 0);
+                    if std::fs::metadata(&p0).map(|m| m.len() <= total).unwrap_or(false) {
+                        let _ = std::fs::rename(&p0, &part);
+                    }
+                }
+            }
+        }
+        clear_parallel_parts(dest);
         let existing = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if existing == total && total > 0 {
             std::fs::rename(&part, dest)?;
@@ -278,7 +296,7 @@ impl Client {
         if total == 0 {
             return Err(Error::Body("arquivo vazio".to_owned()));
         }
-        let n = ranges.clamp(1, 8) as u64;
+        let n = ranges.clamp(1, MAX_PARALLEL_PARTS as u32) as u64;
         let chunk = ((total + n - 1) / n).max(4 * 1024 * 1024);
         let mut chunks = Vec::new();
         let mut start = 0u64;
@@ -287,6 +305,8 @@ impl Client {
             chunks.push((start, end));
             start = end + 1;
         }
+
+        prepare_parallel_parts(dest, path, total, &chunks)?;
 
         let done = AtomicU64::new(0);
         for (i, (s, e)) in chunks.iter().copied().enumerate() {
@@ -381,9 +401,7 @@ impl Client {
             }
         })?;
 
-        let mut joined_os = dest.as_os_str().to_owned();
-        joined_os.push(".part.final");
-        let joined = std::path::PathBuf::from(joined_os);
+        let joined = suffix_path(dest, ".part.final");
         {
             let mut out = std::fs::File::create(&joined)?;
             for (i, (s, e)) in chunks.iter().copied().enumerate() {
@@ -405,14 +423,91 @@ impl Client {
             std::fs::remove_file(dest)?;
         }
         std::fs::rename(&joined, dest)?;
+        let _ = std::fs::remove_file(suffix_path(dest, ".part.meta"));
         Ok(total)
     }
 }
 
-fn part_path(dest: &std::path::Path, index: usize) -> std::path::PathBuf {
+fn suffix_path(dest: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let mut os = dest.as_os_str().to_owned();
-    os.push(format!(".part.{index}"));
+    os.push(suffix);
     std::path::PathBuf::from(os)
+}
+
+fn part_path(dest: &std::path::Path, index: usize) -> std::path::PathBuf {
+    suffix_path(dest, &format!(".part.{index}"))
+}
+
+fn read_part_meta(dest: &std::path::Path) -> Option<PartMeta> {
+    let raw = std::fs::read_to_string(suffix_path(dest, ".part.meta")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Remove parciais incompatíveis ao retomar após mudar `threads` ou trocar de modo.
+/// A parte 0 começa sempre no byte 0, então é aproveitada (e truncada se encolheu) quando
+/// `path` e `total` batem; partes `1+` só ficam se o intervalo `(start, end)` for idêntico.
+fn prepare_parallel_parts(
+    dest: &std::path::Path,
+    path: &str,
+    total: u64,
+    chunks: &[(u64, u64)],
+) -> Result<(), Error> {
+    let _ = std::fs::remove_file(suffix_path(dest, ".part"));
+    let _ = std::fs::remove_file(suffix_path(dest, ".part.final"));
+
+    let valid_meta = read_part_meta(dest).filter(|m| m.path == path && m.total == total);
+    for (i, &(s, e)) in chunks.iter().enumerate() {
+        let part = part_path(dest, i);
+        if !part.exists() {
+            continue;
+        }
+        let max_len = e - s + 1;
+        let matches = match &valid_meta {
+            Some(meta) if i == 0 => {
+                if let Ok(m) = std::fs::metadata(&part) {
+                    if m.len() > max_len {
+                        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
+                            f.set_len(max_len).is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+            Some(meta) => {
+                meta.chunks.get(i) == Some(&(s, e))
+                    && std::fs::metadata(&part).map(|m| m.len() <= max_len).unwrap_or(false)
+            }
+            None => false,
+        };
+        if !matches {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+    for i in chunks.len()..MAX_PARALLEL_PARTS {
+        let _ = std::fs::remove_file(part_path(dest, i));
+    }
+
+    let meta = PartMeta {
+        path: path.to_owned(),
+        total,
+        chunks: chunks.to_vec(),
+    };
+    let text = serde_json::to_string(&meta).map_err(|e| Error::Body(e.to_string()))?;
+    std::fs::write(suffix_path(dest, ".part.meta"), text)?;
+    Ok(())
+}
+
+pub fn clear_parallel_parts(dest: &std::path::Path) {
+    for i in 0..MAX_PARALLEL_PARTS {
+        let _ = std::fs::remove_file(part_path(dest, i));
+    }
+    let _ = std::fs::remove_file(suffix_path(dest, ".part.final"));
+    let _ = std::fs::remove_file(suffix_path(dest, ".part.meta"));
 }
 
 /// Pausa mantendo a conexão aberta; se o servidor derrubar, a próxima tentativa
@@ -737,14 +832,121 @@ mod tests {
         let (base, server) = serve_n(data.clone(), true, 3);
         let client = Client::new(&base, "a=1").unwrap();
         let dest = temp_dest("parallel-resume");
-        let part0 = std::path::PathBuf::from(format!("{}.part.0", dest.display()));
-        std::fs::write(&part0, &data[..100_000]).unwrap();
+        let total = data.len() as u64;
+        let half = (total + 1) / 2;
+        let meta = PartMeta {
+            path: "x".to_owned(),
+            total,
+            chunks: vec![(0, half - 1), (half, total - 1)],
+        };
+        std::fs::write(suffix_path(&dest, ".part.meta"), serde_json::to_string(&meta).unwrap()).unwrap();
+        std::fs::write(part_path(&dest, 0), &data[..100_000]).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let pause = std::sync::atomic::AtomicBool::new(false);
         client
             .download_parallel("x", &dest, 2, &|_, _| {}, &cancel, &pause)
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(!suffix_path(&dest, ".part.meta").exists());
+        server.join().unwrap();
+    }
+
+    fn big_body_14m() -> Vec<u8> {
+        (0..14 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn parallel_resume_discards_mismatched_parts_when_threads_decrease() {
+        let data = big_body_14m();
+        let total = data.len() as u64;
+        let chunk3 = (total + 2) / 3;
+        let c3 = vec![
+            (0, chunk3 - 1),
+            (chunk3, chunk3 * 2 - 1),
+            (chunk3 * 2, total - 1),
+        ];
+        let dest = temp_dest("threads-3-to-2");
+        std::fs::write(
+            suffix_path(&dest, ".part.meta"),
+            serde_json::to_string(&PartMeta { path: "x".into(), total, chunks: c3.clone() }).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(part_path(&dest, 0), &data[..100_000]).unwrap();
+        std::fs::write(part_path(&dest, 1), &data[c3[1].0 as usize..c3[1].0 as usize + 100_000]).unwrap();
+        std::fs::write(part_path(&dest, 2), &data[c3[2].0 as usize..c3[2].0 as usize + 50_000]).unwrap();
+
+        let (base, server) = serve_n(data.clone(), true, 3);
+        let client = Client::new(&base, "a=1").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        client.download_parallel("x", &dest, 2, &|_, _| {}, &cancel, &pause).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        for i in 0..3 {
+            assert!(!part_path(&dest, i).exists());
+        }
+        assert!(!suffix_path(&dest, ".part.meta").exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_resume_truncates_part0_when_threads_increase() {
+        let data = big_body_14m();
+        let total = data.len() as u64;
+        let half = total / 2;
+        let c2 = vec![(0, half - 1), (half, total - 1)];
+        let dest = temp_dest("threads-2-to-3");
+        std::fs::write(
+            suffix_path(&dest, ".part.meta"),
+            serde_json::to_string(&PartMeta { path: "x".into(), total, chunks: c2 }).unwrap(),
+        )
+        .unwrap();
+        // Maior que o novo chunk 0 (~4,89 MiB) para verificar truncamento seguro.
+        std::fs::write(part_path(&dest, 0), &data[..6_000_000]).unwrap();
+        std::fs::write(part_path(&dest, 1), &data[half as usize..half as usize + 100_000]).unwrap();
+
+        // chunk 0 já fecha após truncar, então só partes 1 e 2 pedem Range (1 probe + 2 GET = 3).
+        let (base, server) = serve_n(data.clone(), true, 3);
+        let client = Client::new(&base, "a=1").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        client.download_parallel("x", &dest, 3, &|_, _| {}, &cancel, &pause).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(!suffix_path(&dest, ".part.meta").exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sequential_download_reuses_part0_and_cleans_parallel_parts() {
+        let data = big_body();
+        let total = data.len() as u64;
+        let half = total / 2;
+        let dest = temp_dest("parallel-to-seq");
+        std::fs::write(
+            suffix_path(&dest, ".part.meta"),
+            serde_json::to_string(&PartMeta {
+                path: "x".into(),
+                total,
+                chunks: vec![(0, half - 1), (half, total - 1)],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(part_path(&dest, 0), &data[..100_000]).unwrap();
+        std::fs::write(part_path(&dest, 1), &data[half as usize..half as usize + 50_000]).unwrap();
+
+        let (base, server) = serve(data.clone(), true);
+        let client = Client::new(&base, "a=1").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        client.download("x", &dest, &mut |_, _| {}, &cancel, &pause).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(!suffix_path(&dest, ".part").exists());
+        assert!(!part_path(&dest, 0).exists());
+        assert!(!part_path(&dest, 1).exists());
+        assert!(!suffix_path(&dest, ".part.meta").exists());
         server.join().unwrap();
     }
 
