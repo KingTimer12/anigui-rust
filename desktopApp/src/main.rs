@@ -99,6 +99,12 @@ struct Job {
     pause: Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl Job {
+    fn is_active(&self) -> bool {
+        !self.finished && !self.cancelled && self.error.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct QueueItem {
     name: String,
@@ -466,28 +472,13 @@ impl App {
             self.settings_error = Some(format!("destino inválido: {e}"));
             return;
         }
-        let dest = unique_dest(&dir, &safe_name(&name));
-        self.push_job(remote, name, dest, size);
-        self.pump_queue(ctx);
-    }
-
-    /// Entra na fila parado; quem inicia é `pump_queue`, na ordem da lista.
-    fn push_job(&mut self, remote: String, name: String, dest: std::path::PathBuf, size: i64) {
-        let mut jobs = self.jobs.lock().unwrap();
-        jobs.push(Job {
-            name,
-            remote,
-            dest,
-            done: 0,
-            total: size.max(0) as u64,
-            error: None,
-            waiting: true,
-            cancelled: false,
-            started: false,
-            finished: false,
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
+        let added = {
+            let mut jobs = self.jobs.lock().unwrap();
+            enqueue_download(&mut jobs, &dir, remote, name, size)
+        };
+        if added {
+            self.pump_queue(ctx);
+        }
     }
 
     /// Começa os jobs de cima para baixo, respeitando os downloads simultâneos.
@@ -1033,13 +1024,9 @@ impl App {
         if dirs_only {
             return;
         }
-        for (remote, rel, size) in files {
-            let dest = base.join(local_rel(&rel));
-            if dest.exists() {
-                continue;
-            }
-            let leaf = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
-            self.push_job(remote, leaf, dest, size);
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            enqueue_plan_files(&mut jobs, &base, files);
         }
         self.pump_queue(ctx);
     }
@@ -5548,28 +5535,40 @@ fn queue_file() -> std::path::PathBuf {
 fn load_queue(dir: &std::path::Path) -> Vec<Job> {
     let Ok(raw) = std::fs::read_to_string(queue_file()) else { return Vec::new() };
     let items: Vec<QueueItem> = serde_json::from_str(&raw).unwrap_or_default();
-    items
-        .into_iter()
+    dedup_loaded_queue(dir, items)
+}
+
+fn dedup_loaded_queue(dir: &std::path::Path, items: Vec<QueueItem>) -> Vec<Job> {
+    let mut out = Vec::new();
+    let mut reserved: Vec<std::path::PathBuf> = Vec::new();
+    for i in items {
         // Destino já completo não volta para a fila.
-        .filter(|i| !std::path::Path::new(&i.dest).exists())
-        .map(|i| {
-            let dest = queue_dest(dir, &i);
-            Job {
-                name: i.name,
-                remote: i.remote,
-                dest,
-                done: i.done,
-                total: i.total,
-                error: None,
-                waiting: false,
-                cancelled: false,
-                started: false,
-                finished: false,
-                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            }
-        })
-        .collect()
+        if std::path::Path::new(&i.dest).exists() {
+            continue;
+        }
+        let mut dest = queue_dest(dir, &i);
+        if dest.exists() || reserved.iter().any(|p| same_dest(p, &dest)) {
+            let parent = dest.parent().unwrap_or(dir);
+            let leaf = dest.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo");
+            dest = unique_dest_with(parent, leaf, &reserved, false);
+        }
+        reserved.push(dest.clone());
+        out.push(Job {
+            name: i.name,
+            remote: i.remote,
+            dest,
+            done: i.done,
+            total: i.total,
+            error: None,
+            waiting: false,
+            cancelled: false,
+            started: false,
+            finished: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+    }
+    out
 }
 
 /// Destino de um job salvo em disco: reaproveita se ainda está dentro da pasta de downloads
@@ -5976,9 +5975,31 @@ fn safe_name(name: &str) -> String {
     out
 }
 
-fn unique_dest(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+fn same_dest(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+fn dest_taken(candidate: &std::path::Path, reserved: &[std::path::PathBuf], check_partials: bool) -> bool {
+    candidate.exists()
+        || (check_partials && anitsu::has_partial_files(candidate))
+        || reserved.iter().any(|p| same_dest(p, candidate))
+}
+
+fn unique_dest_with(
+    dir: &std::path::Path,
+    name: &str,
+    reserved: &[std::path::PathBuf],
+    check_partials: bool,
+) -> std::path::PathBuf {
     let candidate = dir.join(name);
-    if !candidate.exists() {
+    if !dest_taken(&candidate, reserved, check_partials) {
         return candidate;
     }
     let path = std::path::Path::new(name);
@@ -5986,11 +6007,73 @@ fn unique_dest(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let ext = path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
     for n in 1..1000 {
         let candidate = dir.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if !dest_taken(&candidate, reserved, check_partials) {
             return candidate;
         }
     }
     candidate
+}
+
+fn new_job(remote: String, name: String, dest: std::path::PathBuf, size: i64) -> Job {
+    Job {
+        name,
+        remote,
+        dest,
+        done: 0,
+        total: size.max(0) as u64,
+        error: None,
+        waiting: true,
+        cancelled: false,
+        started: false,
+        finished: false,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }
+}
+
+/// Reserva destino único considerando disco, fila ativa e parciais órfãos.
+/// Ignora se o mesmo `remote` já estiver ativo na fila.
+fn enqueue_download(
+    jobs: &mut Vec<Job>,
+    dir: &std::path::Path,
+    remote: String,
+    name: String,
+    size: i64,
+) -> bool {
+    if jobs.iter().any(|j| j.is_active() && j.remote == remote) {
+        return false;
+    }
+    let reserved: Vec<std::path::PathBuf> = jobs.iter().filter(|j| j.is_active()).map(|j| j.dest.clone()).collect();
+    let dest = unique_dest_with(dir, &safe_name(&name), &reserved, true);
+    jobs.push(new_job(remote, name, dest, size));
+    true
+}
+
+fn enqueue_plan_files(
+    jobs: &mut Vec<Job>,
+    base: &std::path::Path,
+    files: Vec<(String, String, i64)>,
+) {
+    let mut reserved: Vec<std::path::PathBuf> = jobs.iter().filter(|j| j.is_active()).map(|j| j.dest.clone()).collect();
+    for (remote, rel, size) in files {
+        if jobs.iter().any(|j| j.is_active() && j.remote == remote) {
+            continue;
+        }
+        let raw_dest = base.join(local_rel(&rel));
+        if raw_dest.exists() {
+            continue;
+        }
+        let dest = if reserved.iter().any(|p| same_dest(p, &raw_dest)) {
+            let parent = raw_dest.parent().unwrap_or(base);
+            let leaf = raw_dest.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo");
+            unique_dest_with(parent, leaf, &reserved, true)
+        } else {
+            raw_dest
+        };
+        reserved.push(dest.clone());
+        let leaf = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
+        jobs.push(new_job(remote, leaf, dest, size));
+    }
 }
 
 fn format_date(s: &str) -> String {
@@ -7045,5 +7128,65 @@ mod tests {
         assert!(!h.can_forward(), "navegar descarta o que estava à frente");
         assert_eq!(h.back(), Some(Spot::Folder("Animes".to_owned())));
         assert_eq!(h.forward(), Some(Spot::Catalog));
+    }
+
+    #[test]
+    fn simultaneous_same_name_downloads_get_distinct_dests_and_skip_active_duplicate() {
+        let dir = std::env::temp_dir().join(format!("anigui-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut jobs = Vec::new();
+        assert!(enqueue_download(&mut jobs, &dir, "Anime A/01.mkv".into(), "01.mkv".into(), 100));
+        assert!(enqueue_download(&mut jobs, &dir, "Anime B/01.mkv".into(), "01.mkv".into(), 100));
+        // Duplicata exata ativa do mesmo remote é ignorada.
+        assert!(!enqueue_download(&mut jobs, &dir, "Anime A/01.mkv".into(), "01.mkv".into(), 100));
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].dest, dir.join("01.mkv"));
+        assert_eq!(jobs[1].dest, dir.join("01 (1).mkv"));
+
+        // Parcial órfão no disco também reserva o destino para não misturar bytes.
+        std::fs::write(dir.join("01 (2).mkv.part"), b"orphan").unwrap();
+        assert!(enqueue_download(&mut jobs, &dir, "Anime C/01.mkv".into(), "01.mkv".into(), 100));
+        assert_eq!(jobs[2].dest, dir.join("01 (3).mkv"));
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(enqueue_download(&mut jobs, &dir, "Anime D/01.MKV".into(), "01.MKV".into(), 100));
+            assert_eq!(jobs[3].dest, dir.join("01 (4).MKV"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_plan_and_loaded_queue_avoid_destination_collisions() {
+        let dir = std::env::temp_dir().join(format!("anigui-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("OVA");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut jobs = Vec::new();
+        enqueue_plan_files(&mut jobs, &base, vec![("Animes/OVA/01.mkv".into(), "01.mkv".into(), 100)]);
+        enqueue_plan_files(&mut jobs, &base, vec![
+            ("Animes/OVA/01.mkv".into(), "01.mkv".into(), 100),
+            ("Desenhos/OVA/01.mkv".into(), "01.mkv".into(), 100),
+        ]);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].dest, base.join("01.mkv"));
+        assert_eq!(jobs[1].dest, base.join("01 (1).mkv"));
+
+        let loaded = dedup_loaded_queue(
+            &dir,
+            vec![
+                QueueItem { name: "01.mkv".into(), remote: "A/01.mkv".into(), dest: "/outro/01.mkv".into(), done: 0, total: 10 },
+                QueueItem { name: "01.mkv".into(), remote: "B/01.mkv".into(), dest: "/outro/01.mkv".into(), done: 0, total: 10 },
+            ],
+        );
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].dest, dir.join("01.mkv"));
+        assert_eq!(loaded[1].dest, dir.join("01 (1).mkv"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

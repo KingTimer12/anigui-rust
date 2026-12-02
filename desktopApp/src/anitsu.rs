@@ -510,6 +510,16 @@ pub fn clear_parallel_parts(dest: &std::path::Path) {
     let _ = std::fs::remove_file(suffix_path(dest, ".part.meta"));
 }
 
+pub fn has_partial_files(dest: &std::path::Path) -> bool {
+    if suffix_path(dest, ".part").exists()
+        || suffix_path(dest, ".part.final").exists()
+        || suffix_path(dest, ".part.meta").exists()
+    {
+        return true;
+    }
+    (0..MAX_PARALLEL_PARTS).any(|i| part_path(dest, i).exists())
+}
+
 /// Pausa mantendo a conexão aberta; se o servidor derrubar, a próxima tentativa
 /// retoma pelo `.part`. `shortcut`: pausa longa pode custar a conexão, aceitável.
 fn wait_pause(
