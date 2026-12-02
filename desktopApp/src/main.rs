@@ -285,6 +285,7 @@ struct App {
     pending_play: Option<String>,
     pending_read: Option<String>,
     reader: Option<Reader>,
+    reader_seq: u64,
     reader_tx: std::sync::mpsc::Sender<ReaderMsg>,
     reader_rx: std::sync::mpsc::Receiver<ReaderMsg>,
     streams: Vec<external::Stream>,
@@ -395,6 +396,7 @@ impl App {
             pending_play: None,
             pending_read: None,
             reader: None,
+            reader_seq: 0,
             reader_tx,
             reader_rx,
             streams: Vec::new(),
@@ -3229,15 +3231,21 @@ impl App {
         };
         self.player = None;
         self.player_proxy = None;
+        self.close_reader();
+        self.reader_seq += 1;
+        let id = self.reader_seq;
         // shortcut: o cache guarda um cbz inteiro por capítulo e nunca é limpo; limpar quando começar a incomodar.
         let file = reader_cache_file(&remote, &title);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.reader = Some(Reader {
+            id,
             title,
             file: file.clone(),
             pages: Vec::new(),
             index: 0,
             status: ReaderStatus::Loading,
             texture: None,
+            cancel: cancel.clone(),
         });
         let tx = self.reader_tx.clone();
         let ctx2 = ctx.clone();
@@ -3247,7 +3255,6 @@ impl App {
                     .map_err(|e| format!("pasta do leitor: {e}"))?;
                 if !file.exists() {
                     let (_, client) = session_client(session)?;
-                    let cancel = std::sync::atomic::AtomicBool::new(false);
                     let pause = std::sync::atomic::AtomicBool::new(false);
                     client
                         .download(&remote, &file, &mut |_, _| {}, &cancel, &pause)
@@ -3255,15 +3262,17 @@ impl App {
                 }
                 let pages = cbz_pages(&file)?;
                 let image = cbz_page(&file, &pages[0])?;
-                Ok(ReaderMsg::Opened { pages, image })
+                Ok(ReaderMsg::Opened { id, pages, image })
             })();
-            let _ = tx.send(msg.unwrap_or_else(ReaderMsg::Failed));
+            let _ = tx.send(msg.unwrap_or_else(|error| ReaderMsg::Failed { id, error }));
             ctx2.request_repaint();
         });
     }
 
     fn close_reader(&mut self) {
-        self.reader = None;
+        if let Some(reader) = self.reader.take() {
+            reader.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn reader_goto(&mut self, ctx: &egui::Context, index: usize) {
@@ -3273,14 +3282,15 @@ impl App {
         }
         reader.index = index;
         reader.status = ReaderStatus::Loading;
+        let id = reader.id;
         let name = reader.pages[index].clone();
         let file = reader.file.clone();
         let tx = self.reader_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let msg = match cbz_page(&file, &name) {
-                Ok(image) => ReaderMsg::Page { index, image },
-                Err(e) => ReaderMsg::Failed(e),
+                Ok(image) => ReaderMsg::Page { id, index, image },
+                Err(error) => ReaderMsg::Failed { id, error },
             };
             let _ = tx.send(msg);
             ctx2.request_repaint();
@@ -3290,27 +3300,9 @@ impl App {
     fn poll_reader(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.reader_rx.try_recv() {
             let Some(reader) = &mut self.reader else { continue };
-            let title = reader.title.clone();
-            match msg {
-                ReaderMsg::Opened { pages, image } => {
-                    reader.texture = Some(texture_from(ctx, &format!("cbz-{title}"), &image));
-                    reader.pages = pages;
-                    reader.index = 0;
-                    reader.status = ReaderStatus::Ready;
-                }
-                ReaderMsg::Page { index, image } => {
-                    if index == reader.index {
-                        reader.texture =
-                            Some(texture_from(ctx, &format!("cbz-{title}-{index}"), &image));
-                        reader.status = ReaderStatus::Ready;
-                    }
-                }
-                ReaderMsg::Failed(e) => {
-                    reader.status = ReaderStatus::Failed(e);
-                    reader.texture = None;
-                }
+            if apply_reader_msg(reader, msg, |name, img| Some(texture_from(ctx, name, img))) {
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
     }
 
@@ -5709,9 +5701,9 @@ fn split_hits<'a>(
 // ---------------------------------------------------------------- leitor de mangá (.cbz)
 
 enum ReaderMsg {
-    Opened { pages: Vec<String>, image: image::RgbaImage },
-    Page { index: usize, image: image::RgbaImage },
-    Failed(String),
+    Opened { id: u64, pages: Vec<String>, image: image::RgbaImage },
+    Page { id: u64, index: usize, image: image::RgbaImage },
+    Failed { id: u64, error: String },
 }
 
 enum ReaderStatus {
@@ -5721,12 +5713,47 @@ enum ReaderStatus {
 }
 
 struct Reader {
+    id: u64,
     title: String,
     file: std::path::PathBuf,
     pages: Vec<String>,
     index: usize,
     status: ReaderStatus,
     texture: Option<egui::TextureHandle>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn apply_reader_msg(
+    reader: &mut Reader,
+    msg: ReaderMsg,
+    load_tex: impl FnOnce(&str, &image::RgbaImage) -> Option<egui::TextureHandle>,
+) -> bool {
+    let id = match &msg {
+        ReaderMsg::Opened { id, .. } | ReaderMsg::Page { id, .. } | ReaderMsg::Failed { id, .. } => *id,
+    };
+    if id != reader.id {
+        return false;
+    }
+    match msg {
+        ReaderMsg::Opened { pages, image, .. } => {
+            reader.texture = load_tex(&format!("cbz-{id}"), &image);
+            reader.pages = pages;
+            reader.index = 0;
+            reader.status = ReaderStatus::Ready;
+        }
+        ReaderMsg::Page { index, image, .. } => {
+            if index != reader.index {
+                return false;
+            }
+            reader.texture = load_tex(&format!("cbz-{id}-{index}"), &image);
+            reader.status = ReaderStatus::Ready;
+        }
+        ReaderMsg::Failed { error, .. } => {
+            reader.status = ReaderStatus::Failed(error);
+            reader.texture = None;
+        }
+    }
+    true
 }
 
 /// Cache dos cbz abertos no leitor (não é a pasta de downloads do usuário).
@@ -7277,5 +7304,61 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, a2);
         assert!(a.file_name().unwrap().to_string_lossy().ends_with("Capítulo 01.cbz"));
+    }
+
+    #[test]
+    fn stale_reader_messages_are_ignored_across_opened_page_and_failed() {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        let cancel_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader = Reader {
+            id: 2,
+            title: "Cap B".into(),
+            file: "b.cbz".into(),
+            pages: Vec::new(),
+            index: 0,
+            status: ReaderStatus::Loading,
+            texture: None,
+            cancel: cancel_b,
+        };
+
+        assert!(apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Opened { id: 2, pages: vec!["b1.png".into(), "b2.png".into()], image: img.clone() },
+            |_, _| None,
+        ));
+        assert!(matches!(reader.status, ReaderStatus::Ready));
+        assert_eq!(reader.pages, vec!["b1.png", "b2.png"]);
+
+        // Respostas atrasadas do capítulo 1 (Opened, Page e Failed) não afetam o capítulo 2.
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Opened { id: 1, pages: vec!["a1.png".into()], image: img.clone() },
+            |_, _| None,
+        ));
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Page { id: 1, index: 0, image: img.clone() },
+            |_, _| None,
+        ));
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Failed { id: 1, error: "download cancelado".into() },
+            |_, _| None,
+        ));
+        assert!(matches!(reader.status, ReaderStatus::Ready));
+        assert_eq!(reader.pages, vec!["b1.png", "b2.png"]);
+
+        // Página do capítulo atual fora do índice corrente também é ignorada.
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Page { id: 2, index: 1, image: img.clone() },
+            |_, _| None,
+        ));
+        reader.index = 1;
+        assert!(apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Page { id: 2, index: 1, image: img },
+            |_, _| None,
+        ));
     }
 }
