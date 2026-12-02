@@ -2010,7 +2010,8 @@ impl App {
                 .hint_text("Buscar pastas…")
                 .frame(egui::Frame::NONE)
                 .font(font(14.0, 400))
-                .text_color(FOREGROUND()),
+                .text_color(FOREGROUND())
+                .align(egui::Align2::LEFT_CENTER),
         );
         if edit_resp.has_focus() {
             p.rect_stroke(search_rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY()), StrokeKind::Inside);
@@ -2677,7 +2678,7 @@ impl App {
                     .font(font(24.0, 700))
                     .text_color(FOREGROUND())
                     .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(4, 4)),
+                    .align(egui::Align2::LEFT_CENTER),
             );
             if self.pl_rename_fresh {
                 resp.request_focus();
@@ -4958,7 +4959,8 @@ impl App {
                     egui::TextEdit::singleline(&mut self.settings.download_dir)
                         .frame(egui::Frame::NONE)
                         .font(font(13.0, 400))
-                        .text_color(FOREGROUND()),
+                        .text_color(FOREGROUND())
+                        .align(egui::Align2::LEFT_CENTER),
                 );
                 y += 52.0;
 
@@ -5052,7 +5054,8 @@ impl App {
                         egui::TextEdit::singleline(value)
                             .frame(egui::Frame::NONE)
                             .font(font(12.0, 400))
-                            .text_color(FOREGROUND()),
+                            .text_color(FOREGROUND())
+                            .align(egui::Align2::LEFT_CENTER),
                     );
                 }
                 y += 62.0;
