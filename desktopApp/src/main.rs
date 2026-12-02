@@ -83,8 +83,15 @@ enum CtxTarget {
 /// Tempo de espera antes de abrir o player, para um duplo clique (baixar) não tocar o episódio.
 const PLAY_CLICK_DELAY: f64 = 0.32;
 
+static NEXT_JOB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_job_id() -> u64 {
+    NEXT_JOB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 struct Job {
+    id: u64,
     name: String,
     remote: String,
     dest: std::path::PathBuf,
@@ -491,7 +498,7 @@ impl App {
                 .iter()
                 .filter(|j| j.started && !j.finished && !j.cancelled && j.error.is_none())
                 .count();
-            for (i, job) in jobs.iter().enumerate() {
+            for job in jobs.iter() {
                 if running >= limit {
                     break;
                 }
@@ -504,21 +511,21 @@ impl App {
                 {
                     continue;
                 }
-                start.push(i);
+                start.push(job.id);
                 running += 1;
             }
         }
-        for i in start {
-            self.start_job(ctx, i);
+        for id in start {
+            self.start_job(ctx, id);
         }
     }
 
     /// Inicia (ou retoma) o download do job. A pausa em andamento só alterna o flag.
-    fn start_job(&mut self, ctx: &egui::Context, idx: usize) {
+    fn start_job(&mut self, ctx: &egui::Context, id: u64) {
         let Some(session) = self.session.clone() else { return };
         let (remote, dest, cancel, pause) = {
             let jobs = self.jobs.lock().unwrap();
-            let Some(job) = jobs.get(idx) else { return };
+            let Some(job) = jobs.iter().find(|j| j.id == id) else { return };
             if job.started {
                 return;
             }
@@ -528,7 +535,7 @@ impl App {
         let gate = self.gate.clone();
         let jobs = self.jobs.clone();
         if let Ok(mut jobs) = jobs.lock() {
-            if let Some(job) = jobs.get_mut(idx) {
+            if let Some(job) = find_job_mut(&mut jobs, id) {
                 job.started = true;
                 job.waiting = true;
                 job.cancelled = false;
@@ -544,7 +551,7 @@ impl App {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(mut jobs) = jobs.lock() {
-                if let Some(job) = jobs.get_mut(idx) {
+                if let Some(job) = find_job_mut(&mut jobs, id) {
                     job.waiting = false;
                 }
             }
@@ -554,10 +561,7 @@ impl App {
                 let (_, client) = session_client(session)?;
                 let mut report = |done: u64, total: u64| {
                     if let Ok(mut jobs) = jobs.lock() {
-                        if let Some(job) = jobs.get_mut(idx) {
-                            job.done = done;
-                            job.total = total;
-                        }
+                        apply_job_progress(&mut jobs, id, done, total);
                     }
                     ctx.request_repaint();
                 };
@@ -581,20 +585,7 @@ impl App {
 
             release(&gate);
             if let Ok(mut jobs) = jobs.lock() {
-                if let Some(job) = jobs.get_mut(idx) {
-                    job.started = false;
-                    match result {
-                        Ok(()) => {
-                            job.done = job.total;
-                            job.finished = true;
-                        }
-                        Err(e) if e == "__cancelled__" => {
-                            job.cancelled = true;
-                            job.pause.store(false, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Err(e) => job.error = Some(e),
-                    }
-                }
+                finish_job(&mut jobs, id, result);
             }
             ctx.request_repaint();
         });
@@ -806,7 +797,7 @@ impl App {
             .lock()
             .map(|jobs| {
                 jobs.iter()
-                    .filter(|j| !j.cancelled && j.error.is_none() && !j.finished)
+                    .filter(|j| j.is_active())
                     .map(|j| QueueItem {
                         name: j.name.clone(),
                         remote: j.remote.clone(),
@@ -4682,14 +4673,12 @@ impl App {
 
         // Fila: pausar/retomar todos os ativos e cancelar todos.
         let jobs_now = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
-        let has_active = jobs_now.iter().any(|j| j.started && !j.cancelled && j.error.is_none());
+        let has_active = jobs_now.iter().any(|j| j.started && j.is_active());
         let any_paused = jobs_now.iter().any(|j| j.started && j.pause.load(std::sync::atomic::Ordering::Relaxed));
         let cancel_r = Rect::from_min_size(pos2(header.right() - 44.0, cy - 16.0), vec2(32.0, 32.0));
         let pause_r = Rect::from_min_size(pos2(cancel_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
         let clean_r = Rect::from_min_size(pos2(pause_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
-        let has_done = jobs_now
-            .iter()
-            .any(|j| j.finished || j.cancelled || j.error.is_some());
+        let has_done = jobs_now.iter().any(|j| !j.is_active());
         if icon_button(
             ui,
             p,
@@ -4703,7 +4692,7 @@ impl App {
         .clicked()
         {
             if let Ok(mut jobs) = self.jobs.lock() {
-                jobs.retain(|j| !(j.finished || j.cancelled || j.error.is_some()));
+                clear_done_jobs(&mut jobs);
             }
             self.save_queue();
         }
@@ -4785,8 +4774,8 @@ impl App {
 
         let clipped = p.with_clip_rect(p.clip_rect().intersect(list_rect));
         let tp = &clipped;
-        let mut resume: Option<usize> = None;
-        let mut cancelled_now: Vec<usize> = Vec::new();
+        let mut resume: Option<u64> = None;
+        let mut cancelled_now: Vec<u64> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
             let y = list_rect.top() + i as f32 * (card_h + gap) - self.transfer_scroll;
             let card = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), card_h));
@@ -4824,13 +4813,13 @@ impl App {
             let name = truncate_w(tp, &job.name, font(13.0, 500), name_w);
             text(tp, pos2(card.left() + 12.0, card.top() + 10.0), &name, font(13.0, 500), FOREGROUND());
 
-            let active = !job.cancelled && job.error.is_none() && !job.finished;
+            let active = job.is_active();
             let play_btn = Rect::from_min_size(pos2(card.right() - 76.0, card.top() + 6.0), vec2(32.0, 32.0));
             if icon_button(
                 ui,
                 tp,
                 play_btn,
-                ui.scope_id().with(("job-pause", i)),
+                ui.scope_id().with(("job-pause", job.id)),
                 if paused || !job.started { Icon::Play } else { Icon::Pause },
                 FOREGROUND(),
                 active,
@@ -4841,7 +4830,7 @@ impl App {
                 if job.started {
                     job.pause.store(!paused, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    resume = Some(i);
+                    resume = Some(job.id);
                 }
             }
 
@@ -4850,7 +4839,7 @@ impl App {
                 ui,
                 tp,
                 dis_btn,
-                ui.scope_id().with(("job-cancel", i)),
+                ui.scope_id().with(("job-cancel", job.id)),
                 Icon::X,
                 MUTED(),
                 active,
@@ -4861,7 +4850,7 @@ impl App {
                 if job.started {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    cancelled_now.push(i);
+                    cancelled_now.push(job.id);
                 }
             }
 
@@ -4878,13 +4867,13 @@ impl App {
                 }
             }
         }
-        if let Some(i) = resume {
-            self.start_job(ui.ctx(), i);
+        if let Some(id) = resume {
+            self.start_job(ui.ctx(), id);
         }
         if !cancelled_now.is_empty() {
             if let Ok(mut jobs) = self.jobs.lock() {
-                for i in cancelled_now {
-                    if let Some(job) = jobs.get_mut(i) {
+                for id in cancelled_now {
+                    if let Some(job) = find_job_mut(&mut jobs, id) {
                         job.cancelled = true;
                     }
                 }
@@ -5554,6 +5543,7 @@ fn dedup_loaded_queue(dir: &std::path::Path, items: Vec<QueueItem>) -> Vec<Job> 
         }
         reserved.push(dest.clone());
         out.push(Job {
+            id: next_job_id(),
             name: i.name,
             remote: i.remote,
             dest,
@@ -6016,6 +6006,7 @@ fn unique_dest_with(
 
 fn new_job(remote: String, name: String, dest: std::path::PathBuf, size: i64) -> Job {
     Job {
+        id: next_job_id(),
         name,
         remote,
         dest,
@@ -6028,6 +6019,38 @@ fn new_job(remote: String, name: String, dest: std::path::PathBuf, size: i64) ->
         finished: false,
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }
+}
+
+fn find_job_mut(jobs: &mut [Job], id: u64) -> Option<&mut Job> {
+    jobs.iter_mut().find(|j| j.id == id)
+}
+
+fn clear_done_jobs(jobs: &mut Vec<Job>) {
+    jobs.retain(|j| j.is_active());
+}
+
+fn apply_job_progress(jobs: &mut [Job], id: u64, done: u64, total: u64) {
+    if let Some(job) = find_job_mut(jobs, id) {
+        job.done = done;
+        job.total = total;
+    }
+}
+
+fn finish_job(jobs: &mut [Job], id: u64, result: Result<(), String>) {
+    if let Some(job) = find_job_mut(jobs, id) {
+        job.started = false;
+        match result {
+            Ok(()) => {
+                job.done = job.total;
+                job.finished = true;
+            }
+            Err(e) if e == "__cancelled__" => {
+                job.cancelled = true;
+                job.pause.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => job.error = Some(e),
+        }
     }
 }
 
@@ -7188,5 +7211,35 @@ mod tests {
         assert_eq!(loaded[1].dest, dir.join("01 (1).mkv"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_done_jobs_preserves_progress_and_completion_by_job_id() {
+        let mut jobs = vec![
+            new_job("A".into(), "A.mkv".into(), "A.mkv".into(), 10),
+            new_job("B".into(), "B.mkv".into(), "B.mkv".into(), 100),
+            new_job("C".into(), "C.mkv".into(), "C.mkv".into(), 100),
+        ];
+        jobs[0].finished = true;
+        jobs[1].started = true;
+        jobs[1].waiting = false;
+        let b_id = jobs[1].id;
+        let c_id = jobs[2].id;
+
+        clear_done_jobs(&mut jobs);
+        assert_eq!(jobs.len(), 2);
+
+        apply_job_progress(&mut jobs, b_id, 26, 100);
+        assert_eq!(jobs[0].id, b_id);
+        assert_eq!(jobs[0].done, 26);
+        assert_eq!(jobs[1].id, c_id);
+        assert_eq!(jobs[1].done, 0);
+
+        finish_job(&mut jobs, b_id, Ok(()));
+        assert!(jobs[0].finished);
+        assert!(!jobs[0].started);
+        assert_eq!(jobs[0].done, 100);
+        assert!(!jobs[1].finished);
+        assert_eq!(jobs[1].done, 0);
     }
 }
