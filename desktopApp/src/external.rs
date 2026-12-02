@@ -98,7 +98,7 @@ pub fn launch(
 
 /// Sobe um HTTP local que repassa GET/HEAD com Cookie e Range para a nuvem.
 pub fn start_proxy(remote: &str, cookie: &str) -> Result<(String, Stream), String> {
-    start_proxy_with(remote, cookie, "https://nuvem.anitsu.moe/api/download")
+    start_proxy_with(remote, cookie, &format!("{}/api/download", crate::config::nuvem_url()))
 }
 
 fn start_proxy_with(remote: &str, cookie: &str, upstream: &str) -> Result<(String, Stream), String> {
