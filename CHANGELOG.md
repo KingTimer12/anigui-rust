@@ -4,6 +4,19 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [0.6.4] — 2026-12-03
+
+### Alterado
+
+- **URLs base em `desktopApp/client.config.json` e migração para `twicestans.moe`**: nuvem
+  (`https://nuvem.twicestans.moe`), autenticação Supabase (`https://auth.twicestans.moe`) e
+  `siteUrl` (`https://twicestans.moe`, reservado para uso futuro) passam a ser lidos em tempo de
+  compilação pelo módulo `config`, substituindo as URLs fixas de `anitsu.moe` que não resolvem
+  mais (#9 por @KingTimer12, com validação e limpeza das URLs no carregamento).
+- **Pipeline de release (`release.yml`)**: o passo `Notas da release` agora passa
+  `--repo "$GITHUB_REPOSITORY"` para o `gh release edit`, evitando erro de repositório ausente no
+  job de publicação sem `checkout`.
+
 ## [0.6.3] — 2026-12-02
 
 ### Corrigido
