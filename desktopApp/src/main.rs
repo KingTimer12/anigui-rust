@@ -6259,6 +6259,12 @@ fn paragraph(p: &egui::Painter, pos: Pos2, width: f32, s: &str, f: FontId, color
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Mantém o framebuffer da janela 100% opaco desde o glClear (o padrão do eframe usa
+        // alpha 180/255, o que pode vazar atrás da janela em compositores DWM/DXGI).
+        BACKGROUND().to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll(ui.ctx());
         self.poll_catalog(ui.ctx());

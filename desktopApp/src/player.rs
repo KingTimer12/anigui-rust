@@ -3,6 +3,7 @@
 //! no primeiro frame do callback.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui;
@@ -200,13 +201,18 @@ fn build_api(lib: libloading::Library) -> Result<Api, String> {
     })
 }
 
+struct RepaintSignal {
+    ctx: egui::Context,
+    dirty: AtomicBool,
+}
+
 pub struct Player {
     api: &'static Api,
     handle: Handle,
     render_ctx: RenderCtx,
     url: String,
     started: bool,
-    repaint: Box<egui::Context>,
+    repaint: Box<RepaintSignal>,
     target: Option<Target>,
     quad: Option<Quad>,
     pub error: Option<String>,
@@ -273,7 +279,7 @@ impl Player {
             render_ctx: std::ptr::null_mut(),
             url,
             started: false,
-            repaint: Box::new(ctx),
+            repaint: Box::new(RepaintSignal { ctx, dirty: AtomicBool::new(true) }),
             target: None,
             quad: None,
             error: None,
@@ -369,7 +375,7 @@ impl Player {
                 (self.api.render_set_update)(
                     rc,
                     Some(update_repaint),
-                    (&*self.repaint as *const egui::Context) as *mut c_void,
+                    (&*self.repaint as *const RepaintSignal) as *mut c_void,
                 );
             }
         }
@@ -377,11 +383,13 @@ impl Player {
         if !self.started {
             self.started = true;
             self.command(&["loadfile", &self.url, "replace"]);
+            self.mark_dirty();
         }
 
         let px = info.viewport_in_pixels();
         let (w, h) = (px.width_px.max(1), px.height_px.max(1));
 
+        let mut target_recreated = false;
         if self.target.as_ref().map(|t| (t.w, t.h)) != Some((w, h)) {
             if let Some(old) = self.target.take() {
                 unsafe {
@@ -390,7 +398,10 @@ impl Player {
                 }
             }
             match unsafe { make_target(gl, w, h) } {
-                Some(t) => self.target = Some(t),
+                Some(t) => {
+                    self.target = Some(t);
+                    target_recreated = true;
+                }
                 None => {
                     self.error = Some("falha ao criar FBO do player".to_owned());
                     return;
@@ -410,29 +421,46 @@ impl Player {
 
         let target = self.target.as_ref().unwrap();
         let quad = self.quad.as_ref().unwrap();
+        let should_render = take_frame_dirty(&self.repaint.dirty, target_recreated);
 
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
-            gl.viewport(0, 0, w, h);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            if should_render {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.fbo));
+                gl.viewport(0, 0, w, h);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                gl.color_mask(true, true, true, true);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
 
-            let mut fbo = OpenglFbo { fbo: target.fbo.0.get() as c_int, w, h, internal_format: 0 };
-            let flip: c_int = 0;
-            let block: c_int = 0;
-            let mut params = [
-                RenderParam { kind: PARAM_OPENGL_FBO, data: (&mut fbo as *mut OpenglFbo) as *mut c_void },
-                RenderParam { kind: PARAM_FLIP_Y, data: (&flip as *const c_int) as *mut c_void },
-                RenderParam { kind: PARAM_BLOCK_FOR_TARGET, data: (&block as *const c_int) as *mut c_void },
-                RenderParam { kind: 0, data: std::ptr::null_mut() },
-            ];
-            (self.api.render)(self.render_ctx, params.as_mut_ptr());
+                let mut fbo = OpenglFbo {
+                    fbo: target.fbo.0.get() as c_int,
+                    w,
+                    h,
+                    internal_format: glow::RGBA8 as c_int,
+                };
+                let flip: c_int = 0;
+                let block: c_int = 0;
+                let mut params = [
+                    RenderParam { kind: PARAM_OPENGL_FBO, data: (&mut fbo as *mut OpenglFbo) as *mut c_void },
+                    RenderParam { kind: PARAM_FLIP_Y, data: (&flip as *const c_int) as *mut c_void },
+                    RenderParam { kind: PARAM_BLOCK_FOR_TARGET, data: (&block as *const c_int) as *mut c_void },
+                    RenderParam { kind: 0, data: std::ptr::null_mut() },
+                ];
+                (self.api.render)(self.render_ctx, params.as_mut_ptr());
+            }
 
+            let clip = info.clip_rect_in_pixels();
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(px.left_px, px.from_bottom_px, px.width_px, px.height_px);
-
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.color_mask(true, true, true, true);
             gl.disable(glow::BLEND);
+
             gl.use_program(Some(quad.program));
             gl.bind_vertex_array(Some(quad.vao));
             gl.active_texture(glow::TEXTURE0);
@@ -446,6 +474,10 @@ impl Player {
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.enable(glow::BLEND);
         }
+    }
+
+    fn mark_dirty(&self) {
+        self.repaint.dirty.store(true, Ordering::Release);
     }
 
     fn command(&self, args: &[&str]) {
@@ -526,6 +558,7 @@ impl Player {
 
     pub fn set_pause(&self, paused: bool) {
         self.command(&["set", "pause", if paused { "yes" } else { "no" }]);
+        self.mark_dirty();
     }
 
     pub fn toggle_pause(&self) {
@@ -536,6 +569,7 @@ impl Player {
     /// mpv para no keyframe mais próximo e o salto varia com o GOP do arquivo (dava 8–12 s).
     pub fn skip(&self, seconds: f64) {
         self.command(&["seek", &format!("{seconds:.0}"), "relative+exact"]);
+        self.mark_dirty();
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -549,18 +583,21 @@ impl Player {
     pub fn seek(&self, seconds: f64) {
         let v = format!("{seconds:.3}");
         self.command(&["seek", &v, "absolute"]);
+        self.mark_dirty();
     }
 
     /// Busca precisa (decodifica até o ponto); usada ao soltar a linha do tempo.
     pub fn seek_exact(&self, seconds: f64) {
         let v = format!("{seconds:.3}");
         self.command(&["seek", &v, "absolute+exact"]);
+        self.mark_dirty();
     }
 
     /// Posição vertical das legendas em % da altura do vídeo (100 = base, o padrão do mpv).
     /// Serve para subir a legenda enquanto a barra do player cobre a base do vídeo.
     pub fn set_sub_pos(&self, percent: f64) {
         self.command(&["set", "sub-pos", &format!("{percent:.1}")]);
+        self.mark_dirty();
     }
 
     /// Capítulos do arquivo (título e início). Vazio quando o container não traz capítulos —
@@ -603,11 +640,13 @@ impl Player {
         let prop = if kind == "audio" { "aid" } else { "sid" };
         let value = id.to_string();
         self.command(&["set", prop, &value]);
+        self.mark_dirty();
     }
 
     pub fn disable_track(&self, kind: &str) {
         let prop = if kind == "audio" { "aid" } else { "sid" };
         self.command(&["set", prop, "no"]);
+        self.mark_dirty();
     }
 
     fn get_json(&self, name: &str) -> Option<serde_json::Value> {
@@ -623,6 +662,7 @@ impl Player {
 
     pub fn stop(&self) {
         self.command(&["stop"]);
+        self.mark_dirty();
     }
 }
 
@@ -711,6 +751,14 @@ unsafe fn make_target(gl: &glow::Context, w: i32, h: i32) -> Option<Target> {
     }
 }
 
+// Força alfa 1.0 ao blitar para o framebuffer RGBA8 da janela: o libmpv pode deixar alpha 0
+// no FBO (bordas, limpeza ou interop DXGI/WGL), o que deixa o vídeo transparente no DWM.
+const QUAD_FS: &str = "#version 330 core\nin vec2 v_uv; uniform sampler2D tex; out vec4 color; void main(){ color=vec4(texture(tex, v_uv).rgb, 1.0); }";
+
+fn take_frame_dirty(dirty: &AtomicBool, target_recreated: bool) -> bool {
+    dirty.swap(false, Ordering::AcqRel) || target_recreated
+}
+
 unsafe fn make_quad(gl: &glow::Context) -> Option<Quad> {
     unsafe {
         let vs = gl.create_shader(glow::VERTEX_SHADER).ok()?;
@@ -723,10 +771,7 @@ unsafe fn make_quad(gl: &glow::Context) -> Option<Quad> {
             return None;
         }
         let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
-        gl.shader_source(
-            fs,
-            "#version 330 core\nin vec2 v_uv; uniform sampler2D tex; out vec4 color; void main(){ color=texture(tex, v_uv); }",
-        );
+        gl.shader_source(fs, QUAD_FS);
         gl.compile_shader(fs);
         if !gl.get_shader_compile_status(fs) {
             return None;
@@ -845,10 +890,32 @@ fn resolve_gl(name: &str) -> *mut c_void {
 
 extern "C" fn update_repaint(ctx: *mut c_void) {
     if !ctx.is_null() {
-        let ctx = unsafe { &*(ctx as *const egui::Context) };
-        ctx.request_repaint();
+        let sig = unsafe { &*(ctx as *const RepaintSignal) };
+        sig.dirty.store(true, Ordering::Release);
+        sig.ctx.request_repaint();
     }
 }
 
 /// Açúcar para a UI: mantém o player compartilhado com o PaintCallback.
 pub type SharedPlayer = Arc<Mutex<Player>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quad_fragment_shader_forces_opaque_alpha() {
+        assert!(QUAD_FS.contains("vec4(texture(tex, v_uv).rgb, 1.0)"));
+    }
+
+    #[test]
+    fn take_frame_dirty_throttles_idle_ui_repaints() {
+        let dirty = AtomicBool::new(true);
+        assert!(take_frame_dirty(&dirty, false));
+        assert!(!take_frame_dirty(&dirty, false), "repaint de cursor/foco sem quadro novo reutiliza o FBO");
+        assert!(take_frame_dirty(&dirty, true), "resize do FBO sempre exige render novo");
+        dirty.store(true, Ordering::Release);
+        assert!(take_frame_dirty(&dirty, true));
+        assert!(!dirty.load(Ordering::Acquire), "flag deve ter sido consumida mesmo no resize");
+    }
+}
