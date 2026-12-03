@@ -1,7 +1,5 @@
 //! URLs do cliente, lidas de `client.config.json` (embutido no binário).
 
-#![allow(dead_code)] // site_url ainda sem uso
-
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -9,6 +7,7 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientConfig {
+    #[allow(dead_code)] // siteUrl fica carregado na config para uso futuro
     pub site_url: String,
     pub nuvem_url: String,
     pub supabase_url: String,
@@ -16,21 +15,19 @@ pub struct ClientConfig {
 
 static CONFIG: OnceLock<ClientConfig> = OnceLock::new();
 
+fn clean_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
 pub fn get() -> &'static ClientConfig {
     CONFIG.get_or_init(|| {
         let mut c: ClientConfig = serde_json::from_str(include_str!("../client.config.json"))
             .expect("client.config.json inválido");
-        for u in [&mut c.site_url, &mut c.nuvem_url, &mut c.supabase_url] {
-            while u.ends_with('/') {
-                u.pop();
-            }
-        }
+        c.site_url = clean_url(&c.site_url);
+        c.nuvem_url = clean_url(&c.nuvem_url);
+        c.supabase_url = clean_url(&c.supabase_url);
         c
     })
-}
-
-pub fn site_url() -> &'static str {
-    &get().site_url
 }
 
 pub fn nuvem_url() -> &'static str {
@@ -47,8 +44,11 @@ mod tests {
 
     #[test]
     fn config_parses() {
-        assert!(nuvem_url().starts_with("https://"));
-        assert!(supabase_url().starts_with("https://"));
-        assert!(site_url().starts_with("https://"));
+        for raw in [get().site_url.as_str(), nuvem_url(), supabase_url()] {
+            assert!(raw.starts_with("https://"), "URL esperada com https://: {raw}");
+            assert!(!raw.ends_with('/'));
+            let parsed = url::Url::parse(raw).expect("URL válida na config");
+            assert!(parsed.host_str().is_some());
+        }
     }
 }

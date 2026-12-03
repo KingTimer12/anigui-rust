@@ -75,7 +75,7 @@ pub fn challenge_for(verifier: &str) -> String {
 }
 
 pub fn authorize_url(challenge: &str) -> String {
-    let mut url = Url::parse(&format!("{}/auth/v1/authorize", auth_base())).expect("URL fixa");
+    let mut url = Url::parse(&format!("{}/auth/v1/authorize", auth_base())).expect("URL da config");
     url.query_pairs_mut()
         .append_pair("provider", "discord")
         .append_pair("redirect_to", REDIRECT)
