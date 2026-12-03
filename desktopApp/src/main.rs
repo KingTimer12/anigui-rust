@@ -1,8 +1,8 @@
 //! AniGUI desktop: layout legado (painéis, sidebar de árvore, favoritos, transferências e modais)
 //! e a mesma linguagem visual em toda a interface.
 
-// Release é app de janela: sem console, fechar um terminal não derruba o AniGUI.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Release é app de janela: sem console, fechar um terminal não derruba o AniGUI (exceto em testes).
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod anitsu;
 mod auth;
