@@ -4,6 +4,17 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [0.6.5] — 2026-12-03
+
+### Corrigido
+
+- **Player embutido transparente/piscando em monitores de alta taxa de atualização e múltiplos
+  monitores**: `QUAD_FS` passa a forçar `alpha = 1.0` ao blitar o FBO do `libmpv` para a tela,
+  `App::clear_color` mantém o backbuffer opaco desde o `glClear` (em vez de `alpha 180/255`), e
+  `RepaintSignal` só limpa e chama `mpv_render_context_render` quando há quadro novo do `mpv` (ou
+  resize/comando), reutilizando a textura pronta nos repaints de cursor/foco sem martelar o
+  `libmpv` a 360 Hz e restaurando o estado OpenGL após o render.
+
 ## [0.6.4] — 2026-12-03
 
 ### Alterado

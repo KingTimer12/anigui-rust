@@ -293,10 +293,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          **Novidades na 0.6.4**
+          **Correções na 0.6.5**
 
-          - **Domínio atualizado (`twicestans.moe`)**: os endpoints de nuvem (`https://nuvem.twicestans.moe`) e autenticação (`https://auth.twicestans.moe`) passam a ser carregados de `desktopApp/client.config.json` no build (#9 por @KingTimer12), substituindo os endereços antigos de `anitsu.moe`.
-          - **Pipeline de release**: corrigido `gh release edit` no job `release` passando `--repo "$GITHUB_REPOSITORY"`.
+          - **Player embutido transparente/piscando em alta taxa de atualização e 2 monitores**: o shader do player passa a forçar alfa `1.0` no framebuffer da janela, `App::clear_color` mantém o fundo opaco desde o `glClear` e o `libmpv` só é re-renderizado quando há quadro novo (reaproveitando a textura nos repaints de cursor a 360 Hz e troca de janela, além de restaurar o estado OpenGL).
 
           **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`, mais os três de `arm64`. Todos levam o `libmpv-2.dll` junto.
 
