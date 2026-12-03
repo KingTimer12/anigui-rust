@@ -308,4 +308,4 @@ jobs:
 
           **macOS**: `.dmg` e `.app.tar.gz` para `x64` (Intel) e `arm64` (Apple Silicon), com libmpv embutido. O **player embutido exige macOS 15 ou mais novo** (o libmpv vem dos bottles do Homebrew); do macOS 11 ao 14 o app abre normalmente, mas use **MPV** ou **VLC** externo nas configurações. Sem assinatura Apple: se o Gatekeeper reclamar, use **botão direito > Abrir**, ou rode `xattr -dr com.apple.quarantine /Applications/AniGUI.app`.
           NOTES
-          gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
