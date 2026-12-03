@@ -7,6 +7,7 @@
 mod anitsu;
 mod auth;
 mod catalog;
+mod config;
 mod external;
 mod icons;
 mod player;
@@ -5626,7 +5627,7 @@ fn session_client(session: Value) -> Result<(Value, anitsu::Client), Failure> {
         session
     };
     let cookie = auth::cookie_from_session(&session).map_err(|e| Failure::Other(e.to_string()))?;
-    let client = anitsu::Client::new(anitsu::DEFAULT_BASE, &cookie)
+    let client = anitsu::Client::new(anitsu::default_base(), &cookie)
         .map_err(|e| Failure::Other(e.to_string()))?;
     Ok((session, client))
 }
@@ -5655,7 +5656,7 @@ fn demo_listing() -> DirectoryListing {
 }
 
 fn remote_url(path: &str) -> String {
-    let mut url = url::Url::parse("https://nuvem.anitsu.moe/api/download").expect("URL fixa");
+    let mut url = url::Url::parse(&format!("{}/api/download", config::nuvem_url())).expect("URL da config");
     url.query_pairs_mut().append_pair("path", path);
     url.to_string()
 }
@@ -6762,7 +6763,7 @@ fn net_check() -> eframe::Result<()> {
         .user_agent("AniGUI/0.1")
         .build()
         .expect("cliente");
-    match http.get("https://nuvem.anitsu.moe/api/openapi.json").send() {
+    match http.get(format!("{}/api/openapi.json", config::nuvem_url())).send() {
         Ok(r) => {
             let status = r.status().as_u16();
             let body: Value = r.json().unwrap_or(Value::Null);
@@ -6771,7 +6772,7 @@ fn net_check() -> eframe::Result<()> {
         }
         Err(e) => println!("OPENAPI erro={e}"),
     }
-    match http.get("https://nuvem.anitsu.moe/api/files").send() {
+    match http.get(format!("{}/api/files", config::nuvem_url())).send() {
         Ok(r) => println!("FILES_SEM_COOKIE status={}", r.status().as_u16()),
         Err(e) => println!("FILES_SEM_COOKIE erro={e}"),
     }

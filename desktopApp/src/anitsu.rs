@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_BASE: &str = "https://nuvem.anitsu.moe";
+pub fn default_base() -> &'static str {
+    crate::config::nuvem_url()
+}
+
 const MAX_PARALLEL_PARTS: usize = 8;
 
 #[derive(Serialize, Deserialize)]
@@ -654,15 +657,15 @@ mod tests {
 
     #[test]
     fn rejects_cookie_injection_and_empty() {
-        assert!(Client::new(DEFAULT_BASE, "").is_err());
-        assert!(Client::new(DEFAULT_BASE, "a=1\r\nX: y").is_err());
-        assert!(Client::new(DEFAULT_BASE, "a=1").is_ok());
+        assert!(Client::new(default_base(), "").is_err());
+        assert!(Client::new(default_base(), "a=1\r\nX: y").is_err());
+        assert!(Client::new(default_base(), "a=1").is_ok());
     }
 
     #[test]
     fn builds_without_double_slash() {
-        let c = Client::new("https://nuvem.anitsu.moe/", "a=1").unwrap();
-        assert_eq!(c.base, "https://nuvem.anitsu.moe");
+        let c = Client::new(&format!("{}/", default_base()), "a=1").unwrap();
+        assert_eq!(c.base, default_base());
     }
 
     fn temp_dest(name: &str) -> std::path::PathBuf {

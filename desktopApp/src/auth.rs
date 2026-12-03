@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-pub const AUTH_BASE: &str = "https://auth.anitsu.moe";
+fn auth_base() -> &'static str {
+    crate::config::supabase_url()
+}
 /// Chave anon pública do cliente Anitsu (não é segredo de usuário).
 pub const ANON_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzkxNzMwNDI5LCJleHAiOjE5NDk0MTA0Mjl9.vVKdnGvA4q4lZyZlLzQeO7qjc3J8kUlfnEke495fgjU";
 pub const REDIRECT: &str = "http://localhost:3000/auth/callback";
@@ -73,7 +75,7 @@ pub fn challenge_for(verifier: &str) -> String {
 }
 
 pub fn authorize_url(challenge: &str) -> String {
-    let mut url = Url::parse(&format!("{AUTH_BASE}/auth/v1/authorize")).expect("URL fixa");
+    let mut url = Url::parse(&format!("{}/auth/v1/authorize", auth_base())).expect("URL fixa");
     url.query_pairs_mut()
         .append_pair("provider", "discord")
         .append_pair("redirect_to", REDIRECT)
@@ -198,7 +200,7 @@ fn respond(stream: &mut std::net::TcpStream, status: &str, message: &str) {
 fn exchange(code: &str, verifier: &str) -> Result<Value, Error> {
     let http = reqwest::blocking::Client::new();
     let resp = http
-        .post(format!("{AUTH_BASE}/auth/v1/token?grant_type=pkce"))
+        .post(format!("{}/auth/v1/token?grant_type=pkce", auth_base()))
         .header("apikey", ANON_KEY)
         .header("Authorization", format!("Bearer {ANON_KEY}"))
         .json(&json!({ "auth_code": code, "code_verifier": verifier }))
@@ -222,7 +224,7 @@ pub fn refresh(session: &Value) -> Result<Value, Error> {
         .ok_or_else(|| Error::Shape("sessão sem refresh_token".to_owned()))?;
     let http = reqwest::blocking::Client::new();
     let resp = http
-        .post(format!("{AUTH_BASE}/auth/v1/token?grant_type=refresh_token"))
+        .post(format!("{}/auth/v1/token?grant_type=refresh_token", auth_base()))
         .header("apikey", ANON_KEY)
         .header("Authorization", format!("Bearer {ANON_KEY}"))
         .json(&json!({ "refresh_token": token }))
