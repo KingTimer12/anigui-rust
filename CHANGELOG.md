@@ -4,6 +4,35 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); 
 versionamento semântico a partir da 0.3.0. O texto publicado de cada release fica em
 [Releases](https://github.com/SouBryan/anigui-rust/releases).
 
+## [0.6.3] — 2026-12-02
+
+### Corrigido
+
+- **Retomada paralela após trocar `threads` não corrompe mais o arquivo**: `download_parallel`
+  grava `<destino>.part.meta` (`path`, `total`, `chunks`); ao retomar com outra contagem de
+  threads, reaproveita `.part.0` se `path` e `total` baterem (truncando se encolheu), descarta
+  `.part.1+` cujo intervalo mudou e remove sobras `.part.*`. Trocar para download sequencial (ou
+  cair em `RangeIgnored`) também aproveita `.part.0` compatível e limpa os parciais paralelos.
+- **Downloads simultâneos com o mesmo nome não se sobrescrevem mais**: `unique_dest_with` reserva
+  o destino consultando disco, jobs ativos na fila (case-insensitive no Windows) e parciais
+  órfãos (`.part`, `.part.0..7`, `.part.meta`, `.part.final`). Duplicatas exatas do mesmo
+  `remote` já ativo na fila são ignoradas, e o mesmo controle de colisão cobre download de pasta
+  (`queue_plan`) e recarga do `queue.json`.
+- **Limpar concluídos (✓) não desloca mais progresso nem conclusão entre jobs**: cada `Job` recebeu
+  um `id` monotônico usado por `pump_queue`, `start_job` e pelos botões individuais do painel.
+- **Leitor `.cbz` não mistura capítulos homônimos de pastas diferentes**: o arquivo em `leitor/`
+  agora leva um prefixo SHA-256 do caminho remoto (`reader_cache_file`), limitado para caber no
+  `MAX_PATH` do Windows.
+- **Respostas atrasadas do leitor `.cbz` não sobrescrevem outro capítulo**: `Reader` e
+  `ReaderMsg` (`Opened`, `Page`, `Failed`) carregam o `id` da sessão do leitor; mensagens antigas
+  são descartadas em `poll_reader`, e fechar ou trocar de capítulo cancela o download em curso.
+- **Busca local e filtro A–Z reconhecem acentos latinos**: `catalog::normalize` e
+  `catalog::initial_letter` dobram acentos/macrons latinos (`Pokémon` → `pokemon`, `Tōkyō` →
+  `tokyo`) preservando kanas japoneses (`が` ≠ `か`).
+- **Texto dos campos single-line alinhado ao centro vertical**: `TextEdit::singleline` na busca
+  ("Buscar pastas…" e texto digitado), renomear playlist e caminhos em Configurações passam a usar
+  `Align2::LEFT_CENTER` em vez do `LEFT_TOP` padrão do `egui 0.37`.
+
 ## [0.6.2] — 2026-11-30
 
 ### Adicionado
