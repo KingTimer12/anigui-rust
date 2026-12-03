@@ -1,8 +1,8 @@
 //! AniGUI desktop: layout legado (painéis, sidebar de árvore, favoritos, transferências e modais)
 //! e a mesma linguagem visual em toda a interface.
 
-// Release é app de janela: sem console, fechar um terminal não derruba o AniGUI.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Release é app de janela: sem console, fechar um terminal não derruba o AniGUI (exceto em testes).
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod anitsu;
 mod auth;
@@ -84,8 +84,15 @@ enum CtxTarget {
 /// Tempo de espera antes de abrir o player, para um duplo clique (baixar) não tocar o episódio.
 const PLAY_CLICK_DELAY: f64 = 0.32;
 
+static NEXT_JOB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_job_id() -> u64 {
+    NEXT_JOB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 struct Job {
+    id: u64,
     name: String,
     remote: String,
     dest: std::path::PathBuf,
@@ -98,6 +105,12 @@ struct Job {
     finished: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     pause: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Job {
+    fn is_active(&self) -> bool {
+        !self.finished && !self.cancelled && self.error.is_none()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -273,6 +286,7 @@ struct App {
     pending_play: Option<String>,
     pending_read: Option<String>,
     reader: Option<Reader>,
+    reader_seq: u64,
     reader_tx: std::sync::mpsc::Sender<ReaderMsg>,
     reader_rx: std::sync::mpsc::Receiver<ReaderMsg>,
     streams: Vec<external::Stream>,
@@ -383,6 +397,7 @@ impl App {
             pending_play: None,
             pending_read: None,
             reader: None,
+            reader_seq: 0,
             reader_tx,
             reader_rx,
             streams: Vec::new(),
@@ -467,28 +482,13 @@ impl App {
             self.settings_error = Some(format!("destino inválido: {e}"));
             return;
         }
-        let dest = unique_dest(&dir, &safe_name(&name));
-        self.push_job(remote, name, dest, size);
-        self.pump_queue(ctx);
-    }
-
-    /// Entra na fila parado; quem inicia é `pump_queue`, na ordem da lista.
-    fn push_job(&mut self, remote: String, name: String, dest: std::path::PathBuf, size: i64) {
-        let mut jobs = self.jobs.lock().unwrap();
-        jobs.push(Job {
-            name,
-            remote,
-            dest,
-            done: 0,
-            total: size.max(0) as u64,
-            error: None,
-            waiting: true,
-            cancelled: false,
-            started: false,
-            finished: false,
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
+        let added = {
+            let mut jobs = self.jobs.lock().unwrap();
+            enqueue_download(&mut jobs, &dir, remote, name, size)
+        };
+        if added {
+            self.pump_queue(ctx);
+        }
     }
 
     /// Começa os jobs de cima para baixo, respeitando os downloads simultâneos.
@@ -501,7 +501,7 @@ impl App {
                 .iter()
                 .filter(|j| j.started && !j.finished && !j.cancelled && j.error.is_none())
                 .count();
-            for (i, job) in jobs.iter().enumerate() {
+            for job in jobs.iter() {
                 if running >= limit {
                     break;
                 }
@@ -514,21 +514,21 @@ impl App {
                 {
                     continue;
                 }
-                start.push(i);
+                start.push(job.id);
                 running += 1;
             }
         }
-        for i in start {
-            self.start_job(ctx, i);
+        for id in start {
+            self.start_job(ctx, id);
         }
     }
 
     /// Inicia (ou retoma) o download do job. A pausa em andamento só alterna o flag.
-    fn start_job(&mut self, ctx: &egui::Context, idx: usize) {
+    fn start_job(&mut self, ctx: &egui::Context, id: u64) {
         let Some(session) = self.session.clone() else { return };
         let (remote, dest, cancel, pause) = {
             let jobs = self.jobs.lock().unwrap();
-            let Some(job) = jobs.get(idx) else { return };
+            let Some(job) = jobs.iter().find(|j| j.id == id) else { return };
             if job.started {
                 return;
             }
@@ -538,7 +538,7 @@ impl App {
         let gate = self.gate.clone();
         let jobs = self.jobs.clone();
         if let Ok(mut jobs) = jobs.lock() {
-            if let Some(job) = jobs.get_mut(idx) {
+            if let Some(job) = find_job_mut(&mut jobs, id) {
                 job.started = true;
                 job.waiting = true;
                 job.cancelled = false;
@@ -554,7 +554,7 @@ impl App {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(mut jobs) = jobs.lock() {
-                if let Some(job) = jobs.get_mut(idx) {
+                if let Some(job) = find_job_mut(&mut jobs, id) {
                     job.waiting = false;
                 }
             }
@@ -564,10 +564,7 @@ impl App {
                 let (_, client) = session_client(session)?;
                 let mut report = |done: u64, total: u64| {
                     if let Ok(mut jobs) = jobs.lock() {
-                        if let Some(job) = jobs.get_mut(idx) {
-                            job.done = done;
-                            job.total = total;
-                        }
+                        apply_job_progress(&mut jobs, id, done, total);
                     }
                     ctx.request_repaint();
                 };
@@ -576,7 +573,7 @@ impl App {
                     let cb: &(dyn Fn(u64, u64) + Send + Sync) = &report;
                     result = client.download_parallel(&remote, &dest, settings.threads, cb, &cancel, &pause);
                     if matches!(result, Err(anitsu::Error::RangeIgnored)) {
-                        clear_parallel_parts(&dest, settings.threads as usize);
+                        anitsu::clear_parallel_parts(&dest);
                         result = client.download(&remote, &dest, &mut report, &cancel, &pause);
                     }
                 } else {
@@ -591,20 +588,7 @@ impl App {
 
             release(&gate);
             if let Ok(mut jobs) = jobs.lock() {
-                if let Some(job) = jobs.get_mut(idx) {
-                    job.started = false;
-                    match result {
-                        Ok(()) => {
-                            job.done = job.total;
-                            job.finished = true;
-                        }
-                        Err(e) if e == "__cancelled__" => {
-                            job.cancelled = true;
-                            job.pause.store(false, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Err(e) => job.error = Some(e),
-                    }
-                }
+                finish_job(&mut jobs, id, result);
             }
             ctx.request_repaint();
         });
@@ -816,7 +800,7 @@ impl App {
             .lock()
             .map(|jobs| {
                 jobs.iter()
-                    .filter(|j| !j.cancelled && j.error.is_none() && !j.finished)
+                    .filter(|j| j.is_active())
                     .map(|j| QueueItem {
                         name: j.name.clone(),
                         remote: j.remote.clone(),
@@ -1034,13 +1018,9 @@ impl App {
         if dirs_only {
             return;
         }
-        for (remote, rel, size) in files {
-            let dest = base.join(local_rel(&rel));
-            if dest.exists() {
-                continue;
-            }
-            let leaf = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
-            self.push_job(remote, leaf, dest, size);
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            enqueue_plan_files(&mut jobs, &base, files);
         }
         self.pump_queue(ctx);
     }
@@ -2031,7 +2011,8 @@ impl App {
                 .hint_text("Buscar pastas…")
                 .frame(egui::Frame::NONE)
                 .font(font(14.0, 400))
-                .text_color(FOREGROUND()),
+                .text_color(FOREGROUND())
+                .align(egui::Align2::LEFT_CENTER),
         );
         if edit_resp.has_focus() {
             p.rect_stroke(search_rect, CornerRadius::same(RADIUS_CONTROL), Stroke::new(1.0, PRIMARY()), StrokeKind::Inside);
@@ -2698,7 +2679,7 @@ impl App {
                     .font(font(24.0, 700))
                     .text_color(FOREGROUND())
                     .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(4, 4)),
+                    .align(egui::Align2::LEFT_CENTER),
             );
             if self.pl_rename_fresh {
                 resp.request_focus();
@@ -3140,12 +3121,7 @@ impl App {
             .into_iter()
             .filter(|e| match self.catalog_letter {
                 None => true,
-                Some(letter) => e
-                    .name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase() == letter)
-                    .unwrap_or(false),
+                Some(letter) => catalog::initial_letter(&e.name) == Some(letter),
             })
             .collect();
 
@@ -3252,15 +3228,21 @@ impl App {
         };
         self.player = None;
         self.player_proxy = None;
+        self.close_reader();
+        self.reader_seq += 1;
+        let id = self.reader_seq;
         // shortcut: o cache guarda um cbz inteiro por capítulo e nunca é limpo; limpar quando começar a incomodar.
-        let file = reader_cache_dir().join(safe_name(&title));
+        let file = reader_cache_file(&remote, &title);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.reader = Some(Reader {
+            id,
             title,
             file: file.clone(),
             pages: Vec::new(),
             index: 0,
             status: ReaderStatus::Loading,
             texture: None,
+            cancel: cancel.clone(),
         });
         let tx = self.reader_tx.clone();
         let ctx2 = ctx.clone();
@@ -3270,7 +3252,6 @@ impl App {
                     .map_err(|e| format!("pasta do leitor: {e}"))?;
                 if !file.exists() {
                     let (_, client) = session_client(session)?;
-                    let cancel = std::sync::atomic::AtomicBool::new(false);
                     let pause = std::sync::atomic::AtomicBool::new(false);
                     client
                         .download(&remote, &file, &mut |_, _| {}, &cancel, &pause)
@@ -3278,15 +3259,17 @@ impl App {
                 }
                 let pages = cbz_pages(&file)?;
                 let image = cbz_page(&file, &pages[0])?;
-                Ok(ReaderMsg::Opened { pages, image })
+                Ok(ReaderMsg::Opened { id, pages, image })
             })();
-            let _ = tx.send(msg.unwrap_or_else(ReaderMsg::Failed));
+            let _ = tx.send(msg.unwrap_or_else(|error| ReaderMsg::Failed { id, error }));
             ctx2.request_repaint();
         });
     }
 
     fn close_reader(&mut self) {
-        self.reader = None;
+        if let Some(reader) = self.reader.take() {
+            reader.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn reader_goto(&mut self, ctx: &egui::Context, index: usize) {
@@ -3296,14 +3279,15 @@ impl App {
         }
         reader.index = index;
         reader.status = ReaderStatus::Loading;
+        let id = reader.id;
         let name = reader.pages[index].clone();
         let file = reader.file.clone();
         let tx = self.reader_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let msg = match cbz_page(&file, &name) {
-                Ok(image) => ReaderMsg::Page { index, image },
-                Err(e) => ReaderMsg::Failed(e),
+                Ok(image) => ReaderMsg::Page { id, index, image },
+                Err(error) => ReaderMsg::Failed { id, error },
             };
             let _ = tx.send(msg);
             ctx2.request_repaint();
@@ -3313,27 +3297,9 @@ impl App {
     fn poll_reader(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.reader_rx.try_recv() {
             let Some(reader) = &mut self.reader else { continue };
-            let title = reader.title.clone();
-            match msg {
-                ReaderMsg::Opened { pages, image } => {
-                    reader.texture = Some(texture_from(ctx, &format!("cbz-{title}"), &image));
-                    reader.pages = pages;
-                    reader.index = 0;
-                    reader.status = ReaderStatus::Ready;
-                }
-                ReaderMsg::Page { index, image } => {
-                    if index == reader.index {
-                        reader.texture =
-                            Some(texture_from(ctx, &format!("cbz-{title}-{index}"), &image));
-                        reader.status = ReaderStatus::Ready;
-                    }
-                }
-                ReaderMsg::Failed(e) => {
-                    reader.status = ReaderStatus::Failed(e);
-                    reader.texture = None;
-                }
+            if apply_reader_msg(reader, msg, |name, img| Some(texture_from(ctx, name, img))) {
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
     }
 
@@ -4696,14 +4662,12 @@ impl App {
 
         // Fila: pausar/retomar todos os ativos e cancelar todos.
         let jobs_now = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
-        let has_active = jobs_now.iter().any(|j| j.started && !j.cancelled && j.error.is_none());
+        let has_active = jobs_now.iter().any(|j| j.started && j.is_active());
         let any_paused = jobs_now.iter().any(|j| j.started && j.pause.load(std::sync::atomic::Ordering::Relaxed));
         let cancel_r = Rect::from_min_size(pos2(header.right() - 44.0, cy - 16.0), vec2(32.0, 32.0));
         let pause_r = Rect::from_min_size(pos2(cancel_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
         let clean_r = Rect::from_min_size(pos2(pause_r.left() - 36.0, cy - 16.0), vec2(32.0, 32.0));
-        let has_done = jobs_now
-            .iter()
-            .any(|j| j.finished || j.cancelled || j.error.is_some());
+        let has_done = jobs_now.iter().any(|j| !j.is_active());
         if icon_button(
             ui,
             p,
@@ -4717,7 +4681,7 @@ impl App {
         .clicked()
         {
             if let Ok(mut jobs) = self.jobs.lock() {
-                jobs.retain(|j| !(j.finished || j.cancelled || j.error.is_some()));
+                clear_done_jobs(&mut jobs);
             }
             self.save_queue();
         }
@@ -4799,8 +4763,8 @@ impl App {
 
         let clipped = p.with_clip_rect(p.clip_rect().intersect(list_rect));
         let tp = &clipped;
-        let mut resume: Option<usize> = None;
-        let mut cancelled_now: Vec<usize> = Vec::new();
+        let mut resume: Option<u64> = None;
+        let mut cancelled_now: Vec<u64> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
             let y = list_rect.top() + i as f32 * (card_h + gap) - self.transfer_scroll;
             let card = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), card_h));
@@ -4838,13 +4802,13 @@ impl App {
             let name = truncate_w(tp, &job.name, font(13.0, 500), name_w);
             text(tp, pos2(card.left() + 12.0, card.top() + 10.0), &name, font(13.0, 500), FOREGROUND());
 
-            let active = !job.cancelled && job.error.is_none() && !job.finished;
+            let active = job.is_active();
             let play_btn = Rect::from_min_size(pos2(card.right() - 76.0, card.top() + 6.0), vec2(32.0, 32.0));
             if icon_button(
                 ui,
                 tp,
                 play_btn,
-                ui.scope_id().with(("job-pause", i)),
+                ui.scope_id().with(("job-pause", job.id)),
                 if paused || !job.started { Icon::Play } else { Icon::Pause },
                 FOREGROUND(),
                 active,
@@ -4855,7 +4819,7 @@ impl App {
                 if job.started {
                     job.pause.store(!paused, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    resume = Some(i);
+                    resume = Some(job.id);
                 }
             }
 
@@ -4864,7 +4828,7 @@ impl App {
                 ui,
                 tp,
                 dis_btn,
-                ui.scope_id().with(("job-cancel", i)),
+                ui.scope_id().with(("job-cancel", job.id)),
                 Icon::X,
                 MUTED(),
                 active,
@@ -4875,7 +4839,7 @@ impl App {
                 if job.started {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    cancelled_now.push(i);
+                    cancelled_now.push(job.id);
                 }
             }
 
@@ -4892,13 +4856,13 @@ impl App {
                 }
             }
         }
-        if let Some(i) = resume {
-            self.start_job(ui.ctx(), i);
+        if let Some(id) = resume {
+            self.start_job(ui.ctx(), id);
         }
         if !cancelled_now.is_empty() {
             if let Ok(mut jobs) = self.jobs.lock() {
-                for i in cancelled_now {
-                    if let Some(job) = jobs.get_mut(i) {
+                for id in cancelled_now {
+                    if let Some(job) = find_job_mut(&mut jobs, id) {
                         job.cancelled = true;
                     }
                 }
@@ -4996,7 +4960,8 @@ impl App {
                     egui::TextEdit::singleline(&mut self.settings.download_dir)
                         .frame(egui::Frame::NONE)
                         .font(font(13.0, 400))
-                        .text_color(FOREGROUND()),
+                        .text_color(FOREGROUND())
+                        .align(egui::Align2::LEFT_CENTER),
                 );
                 y += 52.0;
 
@@ -5090,7 +5055,8 @@ impl App {
                         egui::TextEdit::singleline(value)
                             .frame(egui::Frame::NONE)
                             .font(font(12.0, 400))
-                            .text_color(FOREGROUND()),
+                            .text_color(FOREGROUND())
+                            .align(egui::Align2::LEFT_CENTER),
                     );
                 }
                 y += 62.0;
@@ -5549,28 +5515,41 @@ fn queue_file() -> std::path::PathBuf {
 fn load_queue(dir: &std::path::Path) -> Vec<Job> {
     let Ok(raw) = std::fs::read_to_string(queue_file()) else { return Vec::new() };
     let items: Vec<QueueItem> = serde_json::from_str(&raw).unwrap_or_default();
-    items
-        .into_iter()
+    dedup_loaded_queue(dir, items)
+}
+
+fn dedup_loaded_queue(dir: &std::path::Path, items: Vec<QueueItem>) -> Vec<Job> {
+    let mut out = Vec::new();
+    let mut reserved: Vec<std::path::PathBuf> = Vec::new();
+    for i in items {
         // Destino já completo não volta para a fila.
-        .filter(|i| !std::path::Path::new(&i.dest).exists())
-        .map(|i| {
-            let dest = queue_dest(dir, &i);
-            Job {
-                name: i.name,
-                remote: i.remote,
-                dest,
-                done: i.done,
-                total: i.total,
-                error: None,
-                waiting: false,
-                cancelled: false,
-                started: false,
-                finished: false,
-                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            }
-        })
-        .collect()
+        if std::path::Path::new(&i.dest).exists() {
+            continue;
+        }
+        let mut dest = queue_dest(dir, &i);
+        if dest.exists() || reserved.iter().any(|p| same_dest(p, &dest)) {
+            let parent = dest.parent().unwrap_or(dir);
+            let leaf = dest.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo");
+            dest = unique_dest_with(parent, leaf, &reserved, false);
+        }
+        reserved.push(dest.clone());
+        out.push(Job {
+            id: next_job_id(),
+            name: i.name,
+            remote: i.remote,
+            dest,
+            done: i.done,
+            total: i.total,
+            error: None,
+            waiting: false,
+            cancelled: false,
+            started: false,
+            finished: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+    }
+    out
 }
 
 /// Destino de um job salvo em disco: reaproveita se ainda está dentro da pasta de downloads
@@ -5721,9 +5700,9 @@ fn split_hits<'a>(
 // ---------------------------------------------------------------- leitor de mangá (.cbz)
 
 enum ReaderMsg {
-    Opened { pages: Vec<String>, image: image::RgbaImage },
-    Page { index: usize, image: image::RgbaImage },
-    Failed(String),
+    Opened { id: u64, pages: Vec<String>, image: image::RgbaImage },
+    Page { id: u64, index: usize, image: image::RgbaImage },
+    Failed { id: u64, error: String },
 }
 
 enum ReaderStatus {
@@ -5733,17 +5712,78 @@ enum ReaderStatus {
 }
 
 struct Reader {
+    id: u64,
     title: String,
     file: std::path::PathBuf,
     pages: Vec<String>,
     index: usize,
     status: ReaderStatus,
     texture: Option<egui::TextureHandle>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn apply_reader_msg(
+    reader: &mut Reader,
+    msg: ReaderMsg,
+    load_tex: impl FnOnce(&str, &image::RgbaImage) -> Option<egui::TextureHandle>,
+) -> bool {
+    let id = match &msg {
+        ReaderMsg::Opened { id, .. } | ReaderMsg::Page { id, .. } | ReaderMsg::Failed { id, .. } => *id,
+    };
+    if id != reader.id {
+        return false;
+    }
+    match msg {
+        ReaderMsg::Opened { pages, image, .. } => {
+            reader.texture = load_tex(&format!("cbz-{id}"), &image);
+            reader.pages = pages;
+            reader.index = 0;
+            reader.status = ReaderStatus::Ready;
+        }
+        ReaderMsg::Page { index, image, .. } => {
+            if index != reader.index {
+                return false;
+            }
+            reader.texture = load_tex(&format!("cbz-{id}-{index}"), &image);
+            reader.status = ReaderStatus::Ready;
+        }
+        ReaderMsg::Failed { error, .. } => {
+            reader.status = ReaderStatus::Failed(error);
+            reader.texture = None;
+        }
+    }
+    true
 }
 
 /// Cache dos cbz abertos no leitor (não é a pasta de downloads do usuário).
 fn reader_cache_dir() -> std::path::PathBuf {
     vault::data_dir().join("leitor")
+}
+
+/// Inclui hash do caminho remoto para capítulos homônimos de pastas diferentes não colidirem.
+fn reader_cache_file(remote: &str, title: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(remote.as_bytes());
+    let mut prefix = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(prefix, "{b:02x}");
+    }
+    let clean = safe_name(title);
+    let suffix = if clean.chars().count() > 100 {
+        let ext = std::path::Path::new(&clean)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.chars().count() <= 12)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let keep = 100usize.saturating_sub(ext.chars().count());
+        format!("{}{ext}", clean.chars().take(keep).collect::<String>())
+    } else {
+        clean
+    };
+    reader_cache_dir().join(format!("{prefix}-{suffix}"))
 }
 
 /// Nomes das páginas de imagem dentro do cbz, em ordem natural (1, 2, 10).
@@ -5899,17 +5939,6 @@ fn release(gate: &Gate) {
     cv.notify_one();
 }
 
-fn clear_parallel_parts(dest: &std::path::Path, ranges: usize) {
-    for i in 0..ranges.max(1) {
-        let mut os = dest.as_os_str().to_owned();
-        os.push(format!(".part.{i}"));
-        let _ = std::fs::remove_file(std::path::PathBuf::from(os));
-    }
-    let mut joined = dest.as_os_str().to_owned();
-    joined.push(".part.final");
-    let _ = std::fs::remove_file(std::path::PathBuf::from(joined));
-}
-
 /// Segundo clique do duplo clique numa pasta: a pasta já abriu no primeiro, então o
 /// segundo cai na tela de carregamento e só o relógio diz que era duplo clique.
 fn is_folder_double(elapsed: f64, any_click: bool) -> bool {
@@ -5988,9 +6017,31 @@ fn safe_name(name: &str) -> String {
     out
 }
 
-fn unique_dest(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+fn same_dest(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+fn dest_taken(candidate: &std::path::Path, reserved: &[std::path::PathBuf], check_partials: bool) -> bool {
+    candidate.exists()
+        || (check_partials && anitsu::has_partial_files(candidate))
+        || reserved.iter().any(|p| same_dest(p, candidate))
+}
+
+fn unique_dest_with(
+    dir: &std::path::Path,
+    name: &str,
+    reserved: &[std::path::PathBuf],
+    check_partials: bool,
+) -> std::path::PathBuf {
     let candidate = dir.join(name);
-    if !candidate.exists() {
+    if !dest_taken(&candidate, reserved, check_partials) {
         return candidate;
     }
     let path = std::path::Path::new(name);
@@ -5998,11 +6049,106 @@ fn unique_dest(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     let ext = path.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
     for n in 1..1000 {
         let candidate = dir.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if !dest_taken(&candidate, reserved, check_partials) {
             return candidate;
         }
     }
     candidate
+}
+
+fn new_job(remote: String, name: String, dest: std::path::PathBuf, size: i64) -> Job {
+    Job {
+        id: next_job_id(),
+        name,
+        remote,
+        dest,
+        done: 0,
+        total: size.max(0) as u64,
+        error: None,
+        waiting: true,
+        cancelled: false,
+        started: false,
+        finished: false,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }
+}
+
+fn find_job_mut(jobs: &mut [Job], id: u64) -> Option<&mut Job> {
+    jobs.iter_mut().find(|j| j.id == id)
+}
+
+fn clear_done_jobs(jobs: &mut Vec<Job>) {
+    jobs.retain(|j| j.is_active());
+}
+
+fn apply_job_progress(jobs: &mut [Job], id: u64, done: u64, total: u64) {
+    if let Some(job) = find_job_mut(jobs, id) {
+        job.done = done;
+        job.total = total;
+    }
+}
+
+fn finish_job(jobs: &mut [Job], id: u64, result: Result<(), String>) {
+    if let Some(job) = find_job_mut(jobs, id) {
+        job.started = false;
+        match result {
+            Ok(()) => {
+                job.done = job.total;
+                job.finished = true;
+            }
+            Err(e) if e == "__cancelled__" => {
+                job.cancelled = true;
+                job.pause.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => job.error = Some(e),
+        }
+    }
+}
+
+/// Reserva destino único considerando disco, fila ativa e parciais órfãos.
+/// Ignora se o mesmo `remote` já estiver ativo na fila.
+fn enqueue_download(
+    jobs: &mut Vec<Job>,
+    dir: &std::path::Path,
+    remote: String,
+    name: String,
+    size: i64,
+) -> bool {
+    if jobs.iter().any(|j| j.is_active() && j.remote == remote) {
+        return false;
+    }
+    let reserved: Vec<std::path::PathBuf> = jobs.iter().filter(|j| j.is_active()).map(|j| j.dest.clone()).collect();
+    let dest = unique_dest_with(dir, &safe_name(&name), &reserved, true);
+    jobs.push(new_job(remote, name, dest, size));
+    true
+}
+
+fn enqueue_plan_files(
+    jobs: &mut Vec<Job>,
+    base: &std::path::Path,
+    files: Vec<(String, String, i64)>,
+) {
+    let mut reserved: Vec<std::path::PathBuf> = jobs.iter().filter(|j| j.is_active()).map(|j| j.dest.clone()).collect();
+    for (remote, rel, size) in files {
+        if jobs.iter().any(|j| j.is_active() && j.remote == remote) {
+            continue;
+        }
+        let raw_dest = base.join(local_rel(&rel));
+        if raw_dest.exists() {
+            continue;
+        }
+        let dest = if reserved.iter().any(|p| same_dest(p, &raw_dest)) {
+            let parent = raw_dest.parent().unwrap_or(base);
+            let leaf = raw_dest.file_name().and_then(|n| n.to_str()).unwrap_or("arquivo");
+            unique_dest_with(parent, leaf, &reserved, true)
+        } else {
+            raw_dest
+        };
+        reserved.push(dest.clone());
+        let leaf = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
+        jobs.push(new_job(remote, leaf, dest, size));
+    }
 }
 
 fn format_date(s: &str) -> String {
@@ -6510,10 +6656,7 @@ fn dl_cmd(path: String, resume: bool, stop_at: Option<u64>, ranges: u32) -> efra
     if !resume {
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(format!("{}.part", dest.display()));
-        for i in 0..8 {
-            let _ = std::fs::remove_file(format!("{}.part.{i}", dest.display()));
-        }
-        let _ = std::fs::remove_file(format!("{}.part.final", dest.display()));
+        anitsu::clear_parallel_parts(&dest);
     }
     println!("DEST={} ranges={ranges} resume={resume}", dest.display());
 
@@ -6540,7 +6683,7 @@ fn dl_cmd(path: String, resume: bool, stop_at: Option<u64>, ranges: u32) -> efra
         let cb: &(dyn Fn(u64, u64) + Send + Sync) = &report;
         result = client.download_parallel(&path, &dest, ranges, cb, &cancel, &pause);
         if matches!(result, Err(anitsu::Error::RangeIgnored)) {
-            clear_parallel_parts(&dest, ranges as usize);
+            anitsu::clear_parallel_parts(&dest);
             result = client.download(&path, &dest, &mut report, &cancel, &pause);
         }
     } else {
@@ -7060,5 +7203,161 @@ mod tests {
         assert!(!h.can_forward(), "navegar descarta o que estava à frente");
         assert_eq!(h.back(), Some(Spot::Folder("Animes".to_owned())));
         assert_eq!(h.forward(), Some(Spot::Catalog));
+    }
+
+    #[test]
+    fn simultaneous_same_name_downloads_get_distinct_dests_and_skip_active_duplicate() {
+        let dir = std::env::temp_dir().join(format!("anigui-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut jobs = Vec::new();
+        assert!(enqueue_download(&mut jobs, &dir, "Anime A/01.mkv".into(), "01.mkv".into(), 100));
+        assert!(enqueue_download(&mut jobs, &dir, "Anime B/01.mkv".into(), "01.mkv".into(), 100));
+        // Duplicata exata ativa do mesmo remote é ignorada.
+        assert!(!enqueue_download(&mut jobs, &dir, "Anime A/01.mkv".into(), "01.mkv".into(), 100));
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].dest, dir.join("01.mkv"));
+        assert_eq!(jobs[1].dest, dir.join("01 (1).mkv"));
+
+        // Parcial órfão no disco também reserva o destino para não misturar bytes.
+        std::fs::write(dir.join("01 (2).mkv.part"), b"orphan").unwrap();
+        assert!(enqueue_download(&mut jobs, &dir, "Anime C/01.mkv".into(), "01.mkv".into(), 100));
+        assert_eq!(jobs[2].dest, dir.join("01 (3).mkv"));
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(enqueue_download(&mut jobs, &dir, "Anime D/01.MKV".into(), "01.MKV".into(), 100));
+            assert_eq!(jobs[3].dest, dir.join("01 (4).MKV"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_plan_and_loaded_queue_avoid_destination_collisions() {
+        let dir = std::env::temp_dir().join(format!("anigui-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("OVA");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut jobs = Vec::new();
+        enqueue_plan_files(&mut jobs, &base, vec![("Animes/OVA/01.mkv".into(), "01.mkv".into(), 100)]);
+        enqueue_plan_files(&mut jobs, &base, vec![
+            ("Animes/OVA/01.mkv".into(), "01.mkv".into(), 100),
+            ("Desenhos/OVA/01.mkv".into(), "01.mkv".into(), 100),
+        ]);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].dest, base.join("01.mkv"));
+        assert_eq!(jobs[1].dest, base.join("01 (1).mkv"));
+
+        let loaded = dedup_loaded_queue(
+            &dir,
+            vec![
+                QueueItem { name: "01.mkv".into(), remote: "A/01.mkv".into(), dest: "/outro/01.mkv".into(), done: 0, total: 10 },
+                QueueItem { name: "01.mkv".into(), remote: "B/01.mkv".into(), dest: "/outro/01.mkv".into(), done: 0, total: 10 },
+            ],
+        );
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].dest, dir.join("01.mkv"));
+        assert_eq!(loaded[1].dest, dir.join("01 (1).mkv"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_done_jobs_preserves_progress_and_completion_by_job_id() {
+        let mut jobs = vec![
+            new_job("A".into(), "A.mkv".into(), "A.mkv".into(), 10),
+            new_job("B".into(), "B.mkv".into(), "B.mkv".into(), 100),
+            new_job("C".into(), "C.mkv".into(), "C.mkv".into(), 100),
+        ];
+        jobs[0].finished = true;
+        jobs[1].started = true;
+        jobs[1].waiting = false;
+        let b_id = jobs[1].id;
+        let c_id = jobs[2].id;
+
+        clear_done_jobs(&mut jobs);
+        assert_eq!(jobs.len(), 2);
+
+        apply_job_progress(&mut jobs, b_id, 26, 100);
+        assert_eq!(jobs[0].id, b_id);
+        assert_eq!(jobs[0].done, 26);
+        assert_eq!(jobs[1].id, c_id);
+        assert_eq!(jobs[1].done, 0);
+
+        finish_job(&mut jobs, b_id, Ok(()));
+        assert!(jobs[0].finished);
+        assert!(!jobs[0].started);
+        assert_eq!(jobs[0].done, 100);
+        assert!(!jobs[1].finished);
+        assert_eq!(jobs[1].done, 0);
+    }
+
+    #[test]
+    fn reader_cache_separates_same_title_from_different_folders() {
+        let a = reader_cache_file("Mangás/Mangá A/Capítulo 01.cbz", "Capítulo 01.cbz");
+        let b = reader_cache_file("Mangás/Mangá B/Capítulo 01.cbz", "Capítulo 01.cbz");
+        let a2 = reader_cache_file("Mangás/Mangá A/Capítulo 01.cbz", "Capítulo 01.cbz");
+        assert_ne!(a, b);
+        assert_eq!(a, a2);
+        assert!(a.file_name().unwrap().to_string_lossy().ends_with("Capítulo 01.cbz"));
+    }
+
+    #[test]
+    fn stale_reader_messages_are_ignored_across_opened_page_and_failed() {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        let cancel_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader = Reader {
+            id: 2,
+            title: "Cap B".into(),
+            file: "b.cbz".into(),
+            pages: Vec::new(),
+            index: 0,
+            status: ReaderStatus::Loading,
+            texture: None,
+            cancel: cancel_b,
+        };
+
+        assert!(apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Opened { id: 2, pages: vec!["b1.png".into(), "b2.png".into()], image: img.clone() },
+            |_, _| None,
+        ));
+        assert!(matches!(reader.status, ReaderStatus::Ready));
+        assert_eq!(reader.pages, vec!["b1.png", "b2.png"]);
+
+        // Respostas atrasadas do capítulo 1 (Opened, Page e Failed) não afetam o capítulo 2.
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Opened { id: 1, pages: vec!["a1.png".into()], image: img.clone() },
+            |_, _| None,
+        ));
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Page { id: 1, index: 0, image: img.clone() },
+            |_, _| None,
+        ));
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Failed { id: 1, error: "download cancelado".into() },
+            |_, _| None,
+        ));
+        assert!(matches!(reader.status, ReaderStatus::Ready));
+        assert_eq!(reader.pages, vec!["b1.png", "b2.png"]);
+
+        // Página do capítulo atual fora do índice corrente também é ignorada.
+        assert!(!apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Page { id: 2, index: 1, image: img.clone() },
+            |_, _| None,
+        ));
+        reader.index = 1;
+        assert!(apply_reader_msg(
+            &mut reader,
+            ReaderMsg::Page { id: 2, index: 1, image: img },
+            |_, _| None,
+        ));
     }
 }

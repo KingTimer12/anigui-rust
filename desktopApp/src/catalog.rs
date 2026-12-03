@@ -162,9 +162,59 @@ pub fn matches(text: &str, query: &str) -> bool {
     words.len() > 1 && words.iter().all(|w| n.contains(w))
 }
 
-/// Minúsculas e só letras/dígitos: `Re:Zero` e `re zero` caem no mesmo `rezero`.
+/// Minúsculas sem acentos latinos nem pontuação: `Re:Zero` → `rezero`, `Pokémon` → `pokemon`.
+/// Dobra só caracteres latinos para não alterar kanas japoneses (ex.: `が` ≠ `か`).
 pub fn normalize(s: &str) -> String {
-    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.to_lowercase().chars().filter(|c| c.is_alphanumeric()) {
+        match c {
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ß' => out.push_str("ss"),
+            'ĳ' => out.push_str("ij"),
+            _ => out.push(fold_latin(c)),
+        }
+    }
+    out
+}
+
+/// Primeira letra/dígito para o índice A–Z do catálogo, dobrando acentos latinos (`É` → `E`).
+pub fn initial_letter(s: &str) -> Option<char> {
+    let ch = s.chars().find(|c| c.is_alphanumeric())?;
+    let lower = ch.to_lowercase().next()?;
+    let ascii = match lower {
+        'æ' => 'a',
+        'œ' => 'o',
+        'ß' => 's',
+        'ĳ' => 'i',
+        other => fold_latin(other),
+    };
+    Some(ascii.to_ascii_uppercase())
+}
+
+fn fold_latin(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
 }
 
 /// Busca local: exata > prefixo > contém > todas as palavras. Nada de aproximate
@@ -243,6 +293,20 @@ mod tests {
         assert!(!matches("Radiant", "re:zero"));
         assert!(!matches("Ragnastrike Angels", "re zero"));
         assert!(matches("Naruto Shippuuden", "naruto shipp"));
+    }
+
+    #[test]
+    fn normalize_folds_latin_accents_and_preserves_kana() {
+        assert_eq!(normalize("Pokémon"), "pokemon");
+        assert_eq!(normalize("Tōkyō Ghoul"), "tokyoghoul");
+        assert_eq!(normalize("Coração"), "coracao");
+        assert_ne!(normalize("が"), normalize("か"));
+        assert_eq!(initial_letter("Éclair"), Some('E'));
+        assert_eq!(initial_letter("Ōkami-san"), Some('O'));
+
+        let entries = vec![entry(10, "Pokémon", "Pokémon")];
+        assert_eq!(search(&entries, "Pokemon").first().map(|e| e.id), Some(10));
+        assert!(matches("Tōkyō Ghoul", "tokyo"));
     }
 
     #[test]

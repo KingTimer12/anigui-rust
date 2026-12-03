@@ -293,11 +293,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          **Novidades na 0.6.2**
+          **Correções na 0.6.3**
 
-          - **Volume do player**: o controle vertical não fecha mais quando o mouse sobe do ícone para o slider — ele fica aberto enquanto o mouse está no ícone **ou no próprio controle**. As setas **↑/↓** mudam o volume: toque muda 5%, segurando 1 s passa a mudar 10% a cada 0,25 s. Um balão mostra a porcentagem atual.
-          - **Volume salvo por tipo**: vídeo e áudio guardam o próprio valor (os dois começam em 70%) e o ajuste de um episódio vale para os seguintes, inclusive depois de fechar o app.
-          - **Linux arm64 passa a ser padrão**: os quatro pacotes de Linux arm64 (`AppImage`, `.deb`, `.rpm`, `.tar.gz`) agora saem no mesmo pipeline dos outros, em todo release.
+          - **Retomada paralela com mudança de threads**: o download grava `<destino>.part.meta` com o caminho remoto, o tamanho total e os intervalos de cada parte. Ao retomar depois de alterar `threads` (ou trocar para 1 thread), só partes compatíveis são reaproveitadas (`.part.0` é truncado se encolher) e parciais incompatíveis ou órfãos são removidos.
+          - **Downloads simultâneos com o mesmo nome**: a escolha do destino agora considera arquivos ativos na fila (case-insensitive no Windows) e parciais órfãos em disco (incluindo downloads de pasta e recarga do `queue.json`), evitando sobrescrita e mistura de bytes; clicar duas vezes no mesmo arquivo enquanto ele já está ativo na fila ignora a duplicata.
+          - **Limpar concluídos durante transferências ativas**: cada job agora tem um ID próprio em vez de usar a posição no vetor, então o botão ✓ não desloca o progresso nem a conclusão para outro item da fila.
+          - **Leitor de mangá `.cbz`**: o cache em `leitor/` passa a incluir um hash SHA-256 do caminho remoto (evitando colisões entre capítulos de mesmo nome em pastas diferentes), respostas atrasadas de capítulos fechados (`Opened`, `Page` e `Failed`) são descartadas por ID de sessão e fechar ou trocar de capítulo cancela o download em andamento.
+          - **Busca local e filtro A–Z com acentos**: a normalização dobra acentos e macrons latinos (`Pokémon` → `pokemon`, `Tōkyō` → `tokyo`) sem alterar kanas japoneses, e o índice A–Z do catálogo usa o mesmo folding.
+          - **Alinhamento vertical dos campos de texto**: os campos `TextEdit::singleline` (incluindo "Buscar pastas…" e o texto digitado) agora usam `Align2::LEFT_CENTER`, centralizados com a lupa e o breadcrumb.
 
           **Windows**: `windows-x64.zip` (portátil), `windows-x64-setup.exe` (instalador) e `windows-x64.msi`, mais os três de `arm64`. Todos levam o `libmpv-2.dll` junto.
 
