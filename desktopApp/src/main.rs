@@ -11,6 +11,7 @@ mod config;
 mod external;
 mod icons;
 mod player;
+mod presence;
 mod playlist;
 mod settings;
 mod theme;
@@ -287,6 +288,7 @@ struct App {
     pending_read: Option<String>,
     reader: Option<Reader>,
     reader_seq: u64,
+    presence: presence::Presence,
     reader_tx: std::sync::mpsc::Sender<ReaderMsg>,
     reader_rx: std::sync::mpsc::Receiver<ReaderMsg>,
     streams: Vec<external::Stream>,
@@ -398,6 +400,7 @@ impl App {
             pending_read: None,
             reader: None,
             reader_seq: 0,
+            presence: presence::Presence::start(),
             reader_tx,
             reader_rx,
             streams: Vec::new(),
@@ -1574,6 +1577,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_reader(ctx);
+        self.update_presence();
         // Erro do mpv (link quebrado, TLS, codec) vira aviso: senão o player fica em 00:00 mudo.
         if let Some(player) = self.player.as_ref() {
             let mut guard = player.lock().unwrap();
@@ -3264,6 +3268,19 @@ impl App {
             let _ = tx.send(msg.unwrap_or_else(|error| ReaderMsg::Failed { id, error }));
             ctx2.request_repaint();
         });
+    }
+
+    fn update_presence(&mut self) {
+        let state = if let Some(r) = &self.reader {
+            presence::State::Reading { title: r.title.clone(), page: r.index, pages: r.pages.len() }
+        } else if let Some(player) = self.player.as_ref() {
+            let p = player.lock().unwrap();
+            let start = (!p.paused()).then(|| presence::now() - p.time_pos() as i64);
+            presence::State::Watching { title: self.player_title.clone(), start, audio: self.player_audio }
+        } else {
+            presence::State::Idle
+        };
+        self.presence.update(state);
     }
 
     fn close_reader(&mut self) {

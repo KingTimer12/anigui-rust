@@ -29,6 +29,7 @@ sha2 = "0.10"
 url = "2"
 webbrowser = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+discordipc = "0.1.2"
 
 [build-dependencies]
 winresource = "0.1"
