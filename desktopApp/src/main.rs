@@ -3273,8 +3273,10 @@ impl App {
     fn update_presence(&mut self) {
         let state = if let Some(r) = &self.reader {
             presence::State::Reading { title: r.title.clone(), page: r.index, pages: r.pages.len() }
-        } else if let Some(player) = self.player.as_ref() {
-            let p = player.lock().unwrap();
+        } else if let Some(player) = self.player.as_ref().filter(|_| !self.player_hidden)
+            && let Ok(p) = player.lock()
+            && !p.eof()
+        {
             let start = (!p.paused()).then(|| presence::now() - p.time_pos() as i64);
             presence::State::Watching { title: self.player_title.clone(), start, audio: self.player_audio }
         } else {

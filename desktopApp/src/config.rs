@@ -11,6 +11,9 @@ pub struct ClientConfig {
     pub site_url: String,
     pub nuvem_url: String,
     pub supabase_url: String,
+    /// Application ID do Discord Developer Portal (Rich Presence); vazio desliga.
+    #[serde(default)]
+    pub discord_client_id: String,
 }
 
 static CONFIG: OnceLock<ClientConfig> = OnceLock::new();
@@ -36,6 +39,10 @@ pub fn nuvem_url() -> &'static str {
 
 pub fn supabase_url() -> &'static str {
     &get().supabase_url
+}
+
+pub fn discord_client_id() -> &'static str {
+    get().discord_client_id.trim()
 }
 
 #[cfg(test)]

@@ -6,9 +6,8 @@ use discordipc::Client;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Application ID do app no Discord Developer Portal (pode ser trocado por ANIGUI_DISCORD_ID).
-const CLIENT_ID: &str = "0000000000000000000";
-const LARGE_IMAGE: &str = "anigui";
+/// Key do asset em Rich Presence > Art Assets no Developer Portal.
+const LARGE_IMAGE: &str = "anigui_512x512";
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum State {
@@ -92,7 +91,12 @@ fn activity(state: &State, idle_since: i64) -> Activity {
 }
 
 fn run(rx: Receiver<State>) {
-    let id = std::env::var("ANIGUI_DISCORD_ID").unwrap_or_else(|_| CLIENT_ID.to_string());
+    // Sem ID no client.config.json: presence desligado (só esvazia a fila).
+    let id = crate::config::discord_client_id().to_string();
+    if id.is_empty() {
+        while rx.recv().is_ok() {}
+        return;
+    }
     let mut client: Option<Client<discordipc::InnerClient>> = None;
     let mut pending: Option<State> = Some(State::Idle);
     let mut idle_since = now();
